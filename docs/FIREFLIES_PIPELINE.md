@@ -1,6 +1,6 @@
 # Fireflies Meeting Pipeline (First Source)
 
-> **Superseded 2026-10-14:** email is the first source ([ADR-014](ARCHITECTURE_DECISIONS.md#adr-014-email-is-the-first-source)); Fireflies is undecided. Reference only.
+> **2026-12-04:** Fireflies capture is built ([ADR-022](ARCHITECTURE_DECISIONS.md#adr-022-fireflies-dialpad-and-teams-follow-email-fireflies-capture-is-built-first)): `packages/ci_fireflies`, `ci fireflies`. Of this document, §3.1 (scope), the listing part of §3.2 and §3.4 (normalize) exist, with two differences: text is stored in PostgreSQL, not Blob, and scope follows the meeting's organizer or host. The webhook, timers, screening, embedding, publication and deletion handling below are still a design. Email was the first source ([ADR-014](ARCHITECTURE_DECISIONS.md#adr-014-email-is-the-first-source)).
 
 Status: proposed design for the first release. Nothing here is deployed. Fireflies is now the first source; email and then Teams follow on the same foundation (see [ADR-010](ARCHITECTURE_DECISIONS.md#adr-010-fireflies-is-the-first-source)).
 

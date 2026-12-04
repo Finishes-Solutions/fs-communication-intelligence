@@ -53,6 +53,11 @@ class GraphBackend(StrEnum):
     FIXTURE = "fixture"
 
 
+class FirefliesBackend(StrEnum):
+    API = "api"
+    FIXTURE = "fixture"
+
+
 class AuthMode(StrEnum):
     ENTRA = "entra"
     LOCAL_TEST = "local_test"
@@ -85,6 +90,7 @@ _FAKE_BACKENDS: dict[str, StrEnum] = {
     "embedder": EmbedderBackend.FAKE,
     "screener": ScreenerBackend.FAKE,
     "graph_backend": GraphBackend.FIXTURE,
+    "fireflies_backend": FirefliesBackend.FIXTURE,
 }
 
 _LOCAL_DEFAULTS: dict[str, StrEnum] = {
@@ -97,6 +103,7 @@ _CLOUD_DEFAULTS: dict[str, StrEnum] = {
     "embedder": EmbedderBackend.AZURE_OPENAI,
     "screener": ScreenerBackend.AZURE,
     "graph_backend": GraphBackend.GRAPH,
+    "fireflies_backend": FirefliesBackend.API,
 }
 
 
@@ -128,6 +135,13 @@ class Settings(BaseSettings):
     graph_tenant_id: str | None = None
     graph_client_id: str | None = None
     graph_certificate_path: str | None = None
+
+    # Fireflies (ADR-022). The key belongs to a Fireflies user and is a secret: in
+    # Azure the app setting is a Key Vault reference, never the value.
+    fireflies_backend: FirefliesBackend
+    fireflies_api_key: SecretStr | None = None
+    fireflies_api_url: str = "https://api.fireflies.ai/graphql"
+    fireflies_account_ref: str = "finishes-solutions"
 
     # Azure AI services in the Finishes tenant, reached with Entra tokens.
     azure_openai_endpoint: str | None = None

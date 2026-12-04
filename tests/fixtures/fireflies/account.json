@@ -1,0 +1,312 @@
+{
+  "account_ref": "fixture-fireflies-team",
+  "users": [
+    {
+      "user_id": "ffu-pat",
+      "email": "pat.example@finishessolutions.example",
+      "name": "Pat Example",
+      "is_admin": true
+    },
+    {
+      "user_id": "ffu-morgan",
+      "email": "morgan.example@finishessolutions.example",
+      "name": "Morgan Example",
+      "is_admin": false
+    },
+    {
+      "user_id": "ffu-casey",
+      "email": "casey.example@finishessolutions.example",
+      "name": "Casey Example",
+      "is_admin": false
+    }
+  ],
+  "transcripts": [
+    {
+      "id": "FFSYNTH0001",
+      "title": "Example Ridge OAC weekly",
+      "date": 1791817200000,
+      "duration": 31.5,
+      "organizer_email": "pat.example@finishessolutions.example",
+      "host_email": "pat.example@finishessolutions.example",
+      "participants": [
+        "pat.example@finishessolutions.example",
+        "jordan@vendor-framing.example"
+      ],
+      "transcript_url": "https://app.fireflies.ai/view/FFSYNTH0001",
+      "meeting_attendees": [
+        {
+          "displayName": "Pat Example",
+          "email": "pat.example@finishessolutions.example",
+          "name": "Pat Example"
+        },
+        {
+          "displayName": "Jordan Vendor",
+          "email": "jordan@vendor-framing.example",
+          "name": null
+        }
+      ],
+      "speakers": [
+        {
+          "id": 0,
+          "name": "Pat Example"
+        },
+        {
+          "id": 1,
+          "name": "Jordan Vendor"
+        },
+        {
+          "id": 2,
+          "name": "Speaker 3"
+        }
+      ],
+      "sentences": [
+        {
+          "index": 0,
+          "speaker_id": 0,
+          "speaker_name": "Pat Example",
+          "text": "Let's start with the Example Ridge Building B schedule.",
+          "start_time": 0.0,
+          "end_time": 4.5
+        },
+        {
+          "index": 1,
+          "speaker_id": 1,
+          "speaker_name": "Jordan Vendor",
+          "text": "Framing inspection failed on Tuesday, so we are about four days behind.",
+          "start_time": 5.0,
+          "end_time": 9.5
+        },
+        {
+          "index": 2,
+          "speaker_id": 0,
+          "speaker_name": "Pat Example",
+          "text": "What does that do to the draw request for this month?",
+          "start_time": 10.0,
+          "end_time": 14.5
+        },
+        {
+          "index": 3,
+          "speaker_id": 2,
+          "speaker_name": "Speaker 3",
+          "text": "The lender wants the reinspection passed before they release it.",
+          "start_time": 15.0,
+          "end_time": 19.5
+        },
+        {
+          "index": 4,
+          "speaker_id": 1,
+          "speaker_name": "Jordan Vendor",
+          "text": "We can have the corrections done by Friday and reinspect Monday.",
+          "start_time": 20.0,
+          "end_time": 24.5
+        },
+        {
+          "index": 5,
+          "speaker_id": 0,
+          "speaker_name": "Pat Example",
+          "text": "Okay. Send me the revised schedule by end of day Thursday.",
+          "start_time": 25.0,
+          "end_time": 29.5
+        }
+      ],
+      "summary": {
+        "overview": "Framing inspection at Example Ridge Building B failed; schedule is about four days behind and the monthly draw waits on reinspection.",
+        "action_items": "**Jordan Vendor**\nSend the revised schedule to Pat by Thursday end of day.\nComplete corrections by Friday.",
+        "keywords": [
+          "framing inspection",
+          "draw request",
+          "schedule"
+        ],
+        "short_summary": "Inspection failure delays Building B and the draw."
+      }
+    },
+    {
+      "id": "FFSYNTH0002",
+      "title": "Suite 210 renewal prep",
+      "date": 1791907200000,
+      "duration": 12,
+      "organizer_email": "morgan.example@finishessolutions.example",
+      "host_email": "morgan.example@finishessolutions.example",
+      "participants": [
+        "morgan.example@finishessolutions.example"
+      ],
+      "transcript_url": "https://app.fireflies.ai/view/FFSYNTH0002",
+      "meeting_attendees": [
+        {
+          "displayName": null,
+          "email": "morgan.example@finishessolutions.example",
+          "name": null
+        }
+      ],
+      "speakers": [
+        {
+          "id": 0,
+          "name": "Morgan Example"
+        }
+      ],
+      "sentences": [
+        {
+          "index": 0,
+          "speaker_id": 0,
+          "speaker_name": "Morgan Example",
+          "text": "Suite 210 renewal: the tenant asked for two months of free rent.",
+          "start_time": 0.0,
+          "end_time": 4.5
+        },
+        {
+          "index": 1,
+          "speaker_id": 0,
+          "speaker_name": "Morgan Example",
+          "text": "I will counter with one month and a five year term.",
+          "start_time": 5.0,
+          "end_time": 9.5
+        }
+      ],
+      "summary": null
+    },
+    {
+      "id": "FFSYNTH0003",
+      "title": "Lien notice - counsel call",
+      "date": 1791986400000,
+      "duration": 22,
+      "organizer_email": "pat.example@finishessolutions.example",
+      "host_email": "pat.example@finishessolutions.example",
+      "participants": [
+        "pat.example@finishessolutions.example",
+        "avery@excluded-counsel.example"
+      ],
+      "transcript_url": "https://app.fireflies.ai/view/FFSYNTH0003",
+      "meeting_attendees": [
+        {
+          "displayName": null,
+          "email": "pat.example@finishessolutions.example",
+          "name": null
+        },
+        {
+          "displayName": null,
+          "email": "avery@excluded-counsel.example",
+          "name": null
+        }
+      ],
+      "speakers": [
+        {
+          "id": 0,
+          "name": "Pat Example"
+        },
+        {
+          "id": 1,
+          "name": "Avery Counsel"
+        }
+      ],
+      "sentences": [
+        {
+          "index": 0,
+          "speaker_id": 0,
+          "speaker_name": "Pat Example",
+          "text": "This call is with outside counsel about the lien notice.",
+          "start_time": 0.0,
+          "end_time": 4.5
+        },
+        {
+          "index": 1,
+          "speaker_id": 1,
+          "speaker_name": "Avery Counsel",
+          "text": "We recommend responding in writing within ten days.",
+          "start_time": 5.0,
+          "end_time": 9.5
+        }
+      ],
+      "summary": null
+    },
+    {
+      "id": "FFSYNTH0004",
+      "title": "Monthly draw review",
+      "date": 1792087200000,
+      "duration": 18,
+      "organizer_email": "robin@lender-bank.example",
+      "host_email": "pat.example@finishessolutions.example",
+      "participants": [
+        "pat.example@finishessolutions.example",
+        "robin@lender-bank.example"
+      ],
+      "transcript_url": "https://app.fireflies.ai/view/FFSYNTH0004",
+      "meeting_attendees": [
+        {
+          "displayName": null,
+          "email": "pat.example@finishessolutions.example",
+          "name": null
+        },
+        {
+          "displayName": null,
+          "email": "robin@lender-bank.example",
+          "name": null
+        }
+      ],
+      "speakers": [
+        {
+          "id": 0,
+          "name": "Robin Lender"
+        },
+        {
+          "id": 1,
+          "name": "Pat Example"
+        }
+      ],
+      "sentences": [
+        {
+          "index": 0,
+          "speaker_id": 0,
+          "speaker_name": "Robin Lender",
+          "text": "Thanks for joining the monthly draw review.",
+          "start_time": 0.0,
+          "end_time": 4.5
+        },
+        {
+          "index": 1,
+          "speaker_id": 1,
+          "speaker_name": "Pat Example",
+          "text": "Draw 7 for Lot 12 grading is ready except for the retainage line.",
+          "start_time": 5.0,
+          "end_time": 9.5
+        }
+      ],
+      "summary": null
+    },
+    {
+      "id": "FFSYNTH0005",
+      "title": "Budget kickoff",
+      "date": 1762182000000,
+      "duration": 45,
+      "organizer_email": "pat.example@finishessolutions.example",
+      "host_email": "pat.example@finishessolutions.example",
+      "participants": [
+        "pat.example@finishessolutions.example"
+      ],
+      "transcript_url": "https://app.fireflies.ai/view/FFSYNTH0005",
+      "meeting_attendees": [
+        {
+          "displayName": null,
+          "email": "pat.example@finishessolutions.example",
+          "name": null
+        }
+      ],
+      "speakers": [
+        {
+          "id": 0,
+          "name": "Pat Example"
+        }
+      ],
+      "sentences": [
+        {
+          "index": 0,
+          "speaker_id": 0,
+          "speaker_name": "Pat Example",
+          "text": "Kickoff for the 2025 budget cycle.",
+          "start_time": 0.0,
+          "end_time": 4.5
+        }
+      ],
+      "summary": null
+    }
+  ]
+}

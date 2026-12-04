@@ -209,3 +209,34 @@ Decided 2026-10-29 by Matthew: connecting should be "just paste the MCP link and
 - **No state.** The search identity has no database write access (L4). Client registrations, sign-in state, codes and refresh tokens are therefore sealed (AES-256-GCM, purpose-bound, key derived from the broker secret) and handed to the platform instead of stored. Entra's codes are single-use, which makes the broker's codes single-use too. Rotating the broker secret ends every brokered connection.
 - **The secret.** It lives only in Key Vault (`mcp-broker-client-secret`), read by the search identity through an app-setting reference (`scripts/azure/8-mcp-broker.sh`). Nothing logs codes or tokens.
 - **Accepted risk.** Anyone can register a client, but only with an approved platform's return address. A tricked person would therefore hand access to an account on that platform, which still needs that person's own Microsoft sign-in and role. Platforms bind the sign-in to the account that started it.
+
+## ADR-022: Fireflies, Dialpad and Teams Follow Email; Fireflies Capture Is Built First
+
+Decided 2026-12-04 by Matthew: "I am ready to start intaking Teams messages and Fireflies meetings, and Dialpad calls and messages." This ends the "only email gets runtime code" rule of ADR-014. The three sources are built one at a time, each in its own package on the shared tables, in this order unless Matthew changes it: **Fireflies, then Dialpad, then Teams**. The order is by size and risk, not importance: Fireflies is text-only JSON with one key; Teams needs tenant-wide Microsoft Graph permissions that have no equivalent of the Exchange mailbox scope (L5).
+
+**What is built now (Fireflies, capture only).** `packages/ci_fireflies`, migration 0041, `ci fireflies`:
+
+- A Fireflies user is a capture scope (`fireflies_user`), with the same fail-closed rules as a mailbox: the provider must be in the active revision's enabled sources, the user approved for the active dataset, and not excluded. Nobody is approved by default.
+- A meeting is captured when its organizer, or else its host, is an approved user. Item and participant exclusions are checked on the listing, before any transcript text is fetched, and again on the full record.
+- Stored as a `meeting` communication with participants, one `transcript_segments` row per sentence, and the Fireflies summary as provider text. A changed transcript or a late summary is a new version. Unnamed speakers ("Speaker 2") are kept as labels and never matched to a person.
+- **Not built:** screening, masking, classification, embedding and publication for meetings; search and MCP results; the console; scheduled capture, the webhook and deletion sweeps; raw payloads in Blob. Captured meetings stay `fetched`, and the `fireflies-meetings` corpus has no reader grant, so nobody can read them.
+
+**Open decisions (Matthew's; nothing is assumed).**
+
+| ID | Question | Until decided |
+|---|---|---|
+| S-A1 | Who may read meetings, calls, texts and Teams chats. An email reader role does not include them (ADR-005). | New corpora have no reader grant |
+| S-F1 | Which Fireflies users are captured, and from what date | Nobody approved; `ci fireflies capture` needs an explicit period |
+| S-F2 | Which Fireflies seat owns the API key (a personal admin key, or a service seat) | Key read from `FIREFLIES_API_KEY`; none configured |
+| S-F3 | Meetings held for review by title (HR, 1:1, compensation) | Not built |
+| S-D1 | Dialpad: calls only, or also texts; whose lines; whether recorded-call notice and consent are covered | Not built |
+| S-T1 | Teams: whether to grant `Chat.Read.All` and `ChannelMessage.Read.All` (application), which read every chat and channel in the tenant | Not requested |
+
+**Provider facts checked 2026-12-04.**
+
+- Fireflies: the connected account is an admin; the API allows 60 requests a minute per paid seat on Business and Enterprise, and answers 429 with `Retry-After` when exceeded ([limits](https://docs.fireflies.ai/fundamentals/limits)). `transcripts` takes `fromDate`/`toDate`, `limit` up to 50 and `skip` ([transcripts query](https://docs.fireflies.ai/graphql-api/query/transcripts)). The docs site could not be opened from the build environment, so these come from search results of it. Not verified: the plan tier, and whether an admin key lists other members' meetings.
+- Dialpad: the account is plan `pro` with 2 offices (read from the API). Transcripts come from `GET /transcripts/{call_id}`; call and SMS events are webhooks created through the API, and SMS text is not included unless asked for ([event subscriptions](https://developers.dialpad.com/docs/event-subscriptions), [SMS events](https://developers.dialpad.com/docs/sms-events), [transcript](https://developers.dialpad.com/reference/transcriptsget)). Not verified: whether the plan includes AI transcripts and API access to them.
+- Teams: chat export (`/users/{id}/chats/getAllMessages`) needs the application permission `Chat.Read.All`, channel export `ChannelMessage.Read.All`; neither has a delegated form or a per-user scope ([chats: getAllMessages](https://learn.microsoft.com/graph/api/chats-getallmessages), [export APIs](https://learn.microsoft.com/microsoftteams/export-teams-content)). The Teams export APIs are no longer metered since 2025-08-25 ([metered APIs](https://learn.microsoft.com/graph/metered-api-list)). Meeting transcripts (`OnlineMeetingTranscript.Read.All`) can be limited to named organizers with an application access policy ([policy](https://learn.microsoft.com/graph/cloud-communication-online-meeting-application-access-policy)).
+
+**What the other sources need from the shared code.** Processing (`ci_email.process`) and retrieval (`ci_retrieval.search`, `published_email_messages`) assume a mailbox for every item. Making meetings searchable means a meeting path through screening, classification, chunking by speaker and time, and publication, plus retrieval that authorizes and cites items without a mailbox. That is the next piece of work, and it is shared by all three sources.
+
