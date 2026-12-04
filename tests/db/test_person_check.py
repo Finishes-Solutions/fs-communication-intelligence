@@ -25,7 +25,7 @@ READER = Principal("reader-oid", None, (READER_ALL,))
 INVOICE = "Invoice 4471 for Lot 12 grading - payment due Friday"
 NOW = datetime(2026, 10, 28, tzinfo=UTC)
 # The fixtures have fixed dates, so look-back windows end on NOW, never on today.
-WINDOW = {"since": NOW - timedelta(days=60), "until": NOW}
+SINCE = NOW - timedelta(days=60)
 
 
 class CountingRouter(FakePersonRouter):
@@ -114,10 +114,10 @@ def test_every_published_version_gets_a_decision_per_person(ready: dict[str, Any
 
 def test_person_list_comes_from_the_person_check(ready: dict[str, Any]) -> None:
     with connect(dbname=ready["db"], role="ci_search") as conn:
-        report = retrieval.list_actionable(conn, READER, person=PAT, **WINDOW)
-        by_key = retrieval.list_actionable(conn, READER, person="pat", **WINDOW)
+        report = retrieval.list_actionable(conn, READER, person=PAT, since=SINCE, until=NOW)
+        by_key = retrieval.list_actionable(conn, READER, person="pat", since=SINCE, until=NOW)
         no_profile = retrieval.list_actionable(
-            conn, READER, person="ap@finishessolutions.example", **WINDOW
+            conn, READER, person="ap@finishessolutions.example", since=SINCE, until=NOW
         )
     assert report["person_check"] == {"key": "pat", "name": "Pat Example"}
     assert INVOICE in {a["subject"] for a in report["actions"]}
