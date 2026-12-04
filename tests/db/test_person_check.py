@@ -1,7 +1,7 @@
 """Step 2 of action items end to end: profiles, per-person routes, and the lists built from them."""
 
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -23,6 +23,9 @@ PAT = "pat.example@finishessolutions.example"
 MORGAN = "morgan.lee@finishessolutions.example"
 READER = Principal("reader-oid", None, (READER_ALL,))
 INVOICE = "Invoice 4471 for Lot 12 grading - payment due Friday"
+NOW = datetime(2026, 10, 28, tzinfo=UTC)
+# The fixtures have fixed dates, so look-back windows end on NOW, never on today.
+WINDOW = {"since": NOW - timedelta(days=60), "until": NOW}
 
 
 class CountingRouter(FakePersonRouter):
@@ -69,7 +72,7 @@ def ready(database: str) -> Iterator[dict[str, Any]]:
         hours=744,
         include_sent=True,
         profile={"p": 1},
-        now=datetime(2026, 10, 28, tzinfo=UTC),
+        now=NOW,
     )
     router = CountingRouter()
     counts = process_all(lambda: connector("ci_ingest"), backends(router), workers=1)
@@ -111,10 +114,10 @@ def test_every_published_version_gets_a_decision_per_person(ready: dict[str, Any
 
 def test_person_list_comes_from_the_person_check(ready: dict[str, Any]) -> None:
     with connect(dbname=ready["db"], role="ci_search") as conn:
-        report = retrieval.list_actionable(conn, READER, person=PAT, hours=24 * 60)
-        by_key = retrieval.list_actionable(conn, READER, person="pat", hours=24 * 60)
+        report = retrieval.list_actionable(conn, READER, person=PAT, **WINDOW)
+        by_key = retrieval.list_actionable(conn, READER, person="pat", **WINDOW)
         no_profile = retrieval.list_actionable(
-            conn, READER, person="ap@finishessolutions.example", hours=24 * 60
+            conn, READER, person="ap@finishessolutions.example", **WINDOW
         )
     assert report["person_check"] == {"key": "pat", "name": "Pat Example"}
     assert INVOICE in {a["subject"] for a in report["actions"]}

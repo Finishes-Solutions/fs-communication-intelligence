@@ -26,11 +26,6 @@ LIEN = "Notice of mechanic's lien - Example Ridge Phase 2"
 DAYS = 366
 
 
-@pytest.fixture(autouse=True)
-def fixture_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(retrieval, "utcnow", lambda: NOW)
-
-
 def risk_subjects(p: dict[str, Any]) -> set[str]:
     with p["connect"]("ci_search") as conn:
         overview = reports.risk_overview(conn, READER, days=DAYS)

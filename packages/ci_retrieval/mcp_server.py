@@ -290,7 +290,7 @@ def build_server(
         ``hours`` (or from ``start`` to ``stop``) with that caller's fields, no action
         items, no links."""
         hours = max(1.0, min(float(hours), 366 * 24))
-        since = start or datetime.now(UTC) - timedelta(hours=hours)
+        since = start or retrieval.utcnow() - timedelta(hours=hours)
         with connector() as conn:
             fields = risk_access.fields_for(conn, caller)
             found = reports.risk_overview(conn, caller, since=since, until=stop)
@@ -1018,7 +1018,7 @@ def _window(
     elif since_date:
         start = _day(since_date, "since_date")
     else:
-        start = datetime.now(UTC) - timedelta(days=since_days) if since_days else None
+        start = retrieval.utcnow() - timedelta(days=since_days) if since_days else None
     stop: datetime | None
     if until:
         stop = _moment(until, "until", end=True)

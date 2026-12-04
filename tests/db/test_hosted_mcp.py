@@ -38,6 +38,8 @@ TENANT = "11111111-1111-1111-1111-111111111111"
 API_ID = "22222222-2222-2222-2222-222222222222"
 API_URI = f"api://{API_ID}"
 BASE = "https://func-fs-ci-search-dev.azurewebsites.net"
+# The fixtures have fixed dates, so tool windows are given as dates, never "hours" back from today.
+WINDOW = {"since": "2026-08-29", "until": "2026-10-28"}
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 MCP_HEADERS = {
@@ -254,7 +256,7 @@ def test_tools_use_the_callers_identity(app: Any) -> None:
             client,
             token(),
             "list_actionable",
-            {"person": "pat.example@finishessolutions.example", "hours": 24 * 60},
+            {"person": "pat.example@finishessolutions.example", **WINDOW},
         )
         assert "Invoice 4471 for Lot 12 grading - payment due Friday" in {
             a["subject"] for a in report["actions"]
@@ -277,7 +279,7 @@ def test_tools_use_the_callers_identity(app: Any) -> None:
         assert text["total_chars"] > 0 and text["view_url"] == invoice["view_url"]
         # The same request from someone with no role and no grant finds nothing.
         empty = call_tool(
-            client, token(roles=[], oid="stranger-oid"), "list_actionable", {"hours": 24 * 60}
+            client, token(roles=[], oid="stranger-oid"), "list_actionable", dict(WINDOW)
         )
         assert empty["actions"] == [] and empty["risks"] == []
 

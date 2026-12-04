@@ -38,6 +38,7 @@ from ci_processing.screening import FakeScreener
 from ci_retrieval import knowledge as kb
 from ci_retrieval.identity import READER_ALL, READER_OWN, Principal
 
+NOW = datetime(2026, 10, 28, tzinfo=UTC)
 PAT = "pat.example@finishessolutions.example"
 MORGAN = "morgan.lee@finishessolutions.example"
 READER = Principal("reader-oid", None, (READER_ALL,))
@@ -168,7 +169,7 @@ def ready(database: str) -> Iterator[str]:
         hours=744,
         include_sent=True,
         profile={"p": 1},
-        now=datetime(2026, 10, 28, tzinfo=UTC),
+        now=NOW,
     )
     process_all(
         lambda: connector("ci_ingest"),
@@ -727,7 +728,7 @@ def test_search_role_cannot_read_the_base_tables(ready: str) -> None:
 
 def test_learned_names_reach_the_classifier_and_requeue_clears_knowledge(ready: str) -> None:
     with connect(dbname=ready, role="ci_ingest") as conn:
-        learned = knowledge_store.learned_names(conn)
+        learned = knowledge_store.learned_names(conn, now=NOW)
     by_name = {n.name: n for n in learned}
     assert "Example Commons" in by_name  # the lease and the draw request
     assert "Example Ridge" in by_name
@@ -747,7 +748,10 @@ def test_learned_names_reach_the_classifier_and_requeue_clears_knowledge(ready: 
     spy = InjectingClassifier()
     process_all(
         lambda: connect(dbname=ready, role="ci_ingest"),
-        Backends(FakeScreener(), spy, FakeEmbedder()),
+        # "Learned in the last year" counts back from the fixtures' date, not today.
+        Backends(
+            FakeScreener(), spy, FakeEmbedder(), learned=knowledge_store.LearnedCache(now=NOW)
+        ),
         workers=1,
     )
     assert spy.learned_seen and "Example Ridge" in spy.learned_seen[0]

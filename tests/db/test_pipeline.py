@@ -7,7 +7,7 @@ forged filter all return nothing; restricted content is never returned.
 
 import logging
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -25,6 +25,8 @@ from ci_retrieval import search as retrieval
 from ci_retrieval.identity import READER_ALL, READER_OWN, Principal
 
 NOW = datetime(2026, 10, 28, tzinfo=UTC)
+# The fixtures have fixed dates, so look-back windows end on NOW, never on today.
+WINDOW = {"since": NOW - timedelta(days=60), "until": NOW}
 PAT = "pat.example@finishessolutions.example"
 MORGAN = "morgan.lee@finishessolutions.example"
 READER = Principal("reader-oid", None, (READER_ALL,))
@@ -188,7 +190,7 @@ def test_no_grant_wrong_role_and_forged_filter_return_nothing(pipeline: dict[str
 
 def test_actionable_for_a_person(pipeline: dict[str, Any]) -> None:
     with pipeline["connect"]("ci_search") as conn:
-        report = retrieval.list_actionable(conn, READER, person=PAT, hours=24 * 60)
+        report = retrieval.list_actionable(conn, READER, person=PAT, **WINDOW)
     actions = {a["subject"] for a in report["actions"]}
     assert {
         "Invoice 4471 for Lot 12 grading - payment due Friday",
@@ -294,7 +296,7 @@ def test_fast_search_migration_applies_without_superuser(pipeline: dict[str, Any
 def test_actionable_accepts_several_addresses_for_one_person(pipeline: dict[str, Any]) -> None:
     with pipeline["connect"]("ci_search") as conn:
         both = retrieval.list_actionable(
-            conn, READER, person=f" {PAT.upper()} , {MORGAN}", hours=24 * 60
+            conn, READER, person=f" {PAT.upper()} , {MORGAN}", **WINDOW
         )
     subjects = {a["subject"] for a in both["actions"]}
     assert "Invoice 4471 for Lot 12 grading - payment due Friday" in subjects  # Pat

@@ -70,11 +70,6 @@ def stack(database: str) -> Iterator[Callable[[AppRole | None], Connection]]:
     yield connector
 
 
-@pytest.fixture(autouse=True)
-def fixture_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(retrieval, "utcnow", lambda: NOW)
-
-
 def both_ways(
     stack: Callable[[AppRole | None], Connection],
     monkeypatch: pytest.MonkeyPatch,

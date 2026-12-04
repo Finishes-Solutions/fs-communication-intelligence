@@ -24,6 +24,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from ci_core.db import Connection
@@ -48,9 +49,11 @@ Ref = tuple[str, str] | int  # (kind, key) of an entity to find or create, or a 
 
 @dataclass
 class LearnedCache:
-    """The learned names, re-read at most every ``seconds`` (one per processing run)."""
+    """The learned names, re-read at most every ``seconds`` (one per processing run).
+    ``now`` is passed to learned_names (None: the database's current time)."""
 
     seconds: float = LEARNED_SECONDS
+    now: datetime | None = None
     _at: float = 0.0
     _names: tuple[LearnedName, ...] = ()
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -59,7 +62,7 @@ class LearnedCache:
         with self._lock:
             if self._at and time.monotonic() - self._at < self.seconds:
                 return self._names
-        names = tuple(learned_names(conn))
+        names = tuple(learned_names(conn, now=self.now))
         with self._lock:
             self._at, self._names = time.monotonic(), names
         return names
@@ -79,20 +82,26 @@ _PUBLISHED_MENTIONS = """
 
 
 def learned_names(
-    conn: Connection, *, minimum: int = LEARNED_MIN_MESSAGES, limit: int = LEARNED_LIMIT
+    conn: Connection,
+    *,
+    minimum: int = LEARNED_MIN_MESSAGES,
+    limit: int = LEARNED_LIMIT,
+    now: datetime | None = None,
 ) -> list[LearnedName]:
     """Properties, organizations, terms and meetings seen in at least ``minimum`` messages over
-    the last year, most frequent first, as the classifier is shown them."""
+    the last year, most frequent first, as the classifier is shown them. The year ends at
+    ``now`` (default: the database's current time; tests with fixed-date fixtures pass it)."""
     rows = conn.execute(
         f"""
         WITH m AS ({_PUBLISHED_MENTIONS}
                    AND r.kind IN ('property', 'organization', 'term', 'meeting')
-                   AND c.occurred_at > now() - make_interval(days => %(days)s))
+                   AND c.occurred_at > COALESCE(%(now)s::timestamptz, now())
+                                       - make_interval(days => %(days)s))
         SELECT entity_id, kind, max(name_override) AS override, count(DISTINCT cid) AS n
         FROM m GROUP BY entity_id, kind HAVING count(DISTINCT cid) >= %(minimum)s
         ORDER BY n DESC, entity_id LIMIT %(limit)s
         """,  # noqa: S608 - the fragment is a constant
-        {"days": LEARNED_DAYS, "minimum": minimum, "limit": limit},
+        {"days": LEARNED_DAYS, "minimum": minimum, "limit": limit, "now": now},
     ).fetchall()
     if not rows:
         return []

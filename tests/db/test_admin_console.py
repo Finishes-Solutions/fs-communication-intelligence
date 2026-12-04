@@ -77,12 +77,6 @@ def auth(**overrides: Any) -> dict[str, str]:
     return {"Authorization": f"Bearer {token(**overrides)}"}
 
 
-@pytest.fixture(autouse=True)
-def fixture_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Action-item windows ("hours" back) end on the fixtures' date, not today."""
-    monkeypatch.setattr(retrieval, "utcnow", lambda: datetime(2026, 10, 28, tzinfo=UTC))
-
-
 @pytest.fixture(scope="module")
 def files(tmp_path_factory: pytest.TempPathFactory) -> DirectoryStore:
     return DirectoryStore(tmp_path_factory.mktemp("originals"))

@@ -9,17 +9,32 @@ module, so never point PG* variables at a real server when running tests.
 import os
 import sys
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import psycopg
 import pytest
 
 from ci_core.db import Connection, connect
+from ci_retrieval import search as retrieval
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "db"))
 import migrate
 
 DB_NAME = os.environ.get("CI_PYTEST_DB", "ci_pytest")
+
+# The synthetic emails in tests/fixtures/email have fixed dates (the newest is from
+# October 2026) and every test module captures them as of this moment.
+FIXTURE_NOW = datetime(2026, 10, 28, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def fixture_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Look-back windows ("the last N hours or days") end on the fixtures' date, not
+    today, so no database test depends on the day it runs. It pins the one clock the
+    retrieval code reads (ci_retrieval.search.utcnow). Code that takes ``now``,
+    ``since`` or ``until`` should still be given them explicitly."""
+    monkeypatch.setattr(retrieval, "utcnow", lambda: FIXTURE_NOW)
 
 
 def _admin() -> psycopg.Connection[tuple[object, ...]]:

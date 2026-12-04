@@ -629,7 +629,7 @@ def build_admin_app(
         return retrieval.Filters(
             mailbox=q.get("mailbox") or None,
             sender=q.get("sender") or None,
-            since=first or (datetime.now(UTC) - timedelta(days=days) if days else None),
+            since=first or (retrieval.utcnow() - timedelta(days=days) if days else None),
             until=last + timedelta(days=1) if last else None,
             label=q.get("label") or None,
             property=q.get("property") or None,
@@ -870,7 +870,7 @@ def build_admin_app(
                 principal,
                 kinds=[k for k in (q.get("kinds") or "").split(",") if k] or None,
                 focus=int(focus) if focus else None,
-                since=datetime.now(UTC) - timedelta(days=_int(request, "days", 365, 1, 3660))
+                since=retrieval.utcnow() - timedelta(days=_int(request, "days", 365, 1, 3660))
                 if days
                 else None,
                 limit=_int(request, "limit", 80, 2, kb.GRAPH_MAX_NODES),

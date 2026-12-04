@@ -135,7 +135,10 @@ class Result:
 
 
 def utcnow() -> datetime:
-    """The current time; tests pin it so windows match the fixtures' fixed dates."""
+    """The current time, for every look-back window ("the last N hours or days").
+
+    Read the clock here and nowhere else in the retrieval code: the database tests
+    pin this function (tests/db/conftest.py) because their fixtures have fixed dates."""
     return datetime.now(UTC)
 
 
@@ -392,7 +395,7 @@ def rows_source(labels: Sequence[str] | None, since: datetime | None = None) -> 
     the label index when the period is long or open. Parameters: NO_SOURCE's."""
     if not labels:
         return _WINDOW
-    if since is not None and datetime.now(UTC) - since <= _LABEL_INDEX_AFTER:
+    if since is not None and utcnow() - since <= _LABEL_INDEX_AFTER:
         return f"(SELECT w.* FROM {_WINDOW} w WHERE w.yes_labels && %(src_labels)s::text[])"  # noqa: S608
     return _LABELLED
 
@@ -1079,7 +1082,7 @@ def _listing_rows(
     narrow = filters.sender or filters.property or filters.entity
     if filters.since is None and ids is None and conversation is None and not narrow:
         spans = [*_LOOK_BACK_DAYS, None]
-    end = filters.until or datetime.now(UTC)
+    end = filters.until or utcnow()
     rows: list[dict[str, Any]] = []
     for span in spans:
         since = filters.since if span is None else end - timedelta(days=span)
@@ -1167,7 +1170,7 @@ def _listing_rows_paged(
     spans: list[int | None] = [None]
     if filters.since is None and filters.mailbox and not narrow:
         spans = [*_LOOK_BACK_DAYS, None]
-    end = filters.until or datetime.now(UTC)
+    end = filters.until or utcnow()
     row_limit = min(max(PAGE_ROWS_MIN, 3 * need), PAGE_ROWS_MAX)
     for span in spans:
         since = filters.since if span is None else end - timedelta(days=span)

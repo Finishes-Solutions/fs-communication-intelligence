@@ -16,6 +16,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from ci_core.db import Connection
+from ci_retrieval import search as retrieval
 from ci_retrieval.identity import Principal
 from ci_retrieval.search import (
     _AUTH,
@@ -432,7 +433,7 @@ def risk_overview(
     made from those rows.
     """
     impact, likelihood = _level(impact, "impact"), _level(likelihood, "likelihood")
-    end = (until or now or datetime.now(UTC)).astimezone(UTC)
+    end = (until or now or retrieval.utcnow()).astimezone(UTC)
     since = since.astimezone(UTC) if since is not None else None
     if since is not None:  # an exact period; the previous one is as long, just before it
         start = max(since, end - timedelta(days=366))
@@ -635,7 +636,7 @@ def review_queue(
         raise ValueError(f"mode must be one of {', '.join(REVIEW_MODES)}")
     if mode == "label" and not label:
         raise ValueError("pick a label to review")
-    since = datetime.now(UTC) - timedelta(days=since_days) if since_days else None
+    since = retrieval.utcnow() - timedelta(days=since_days) if since_days else None
     where = {
         "random": "",
         "uncertain": "AND cardinality(cl.uncertain_labels) > 0",
