@@ -7,7 +7,7 @@ forged filter all return nothing; restricted content is never returned.
 
 import logging
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -188,7 +188,7 @@ def test_no_grant_wrong_role_and_forged_filter_return_nothing(pipeline: dict[str
 
 def test_actionable_for_a_person(pipeline: dict[str, Any]) -> None:
     with pipeline["connect"]("ci_search") as conn:
-        report = retrieval.list_actionable(conn, READER, person=PAT, hours=24 * 60)
+        report = retrieval.list_actionable(conn, READER, person=PAT, since=NOW - timedelta(days=60))
     actions = {a["subject"] for a in report["actions"]}
     assert {
         "Invoice 4471 for Lot 12 grading - payment due Friday",
@@ -294,7 +294,7 @@ def test_fast_search_migration_applies_without_superuser(pipeline: dict[str, Any
 def test_actionable_accepts_several_addresses_for_one_person(pipeline: dict[str, Any]) -> None:
     with pipeline["connect"]("ci_search") as conn:
         both = retrieval.list_actionable(
-            conn, READER, person=f" {PAT.upper()} , {MORGAN}", hours=24 * 60
+            conn, READER, person=f" {PAT.upper()} , {MORGAN}", since=NOW - timedelta(days=60)
         )
     subjects = {a["subject"] for a in both["actions"]}
     assert "Invoice 4471 for Lot 12 grading - payment due Friday" in subjects  # Pat

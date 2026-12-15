@@ -658,6 +658,14 @@ def _metadata(conn: Connection, ids: Sequence[str]) -> dict[str, dict[str, Any]]
     return {r["communication_id"]: r for r in rows}
 
 
+def _own_copy_lookup(conn: Connection) -> bool:
+    """True once migration 0042 is applied; until then the views are asked (slow)."""
+    row = conn.execute(
+        "SELECT to_regprocedure('ci.own_copy_links(uuid[], text)') IS NOT NULL AS ok"
+    ).fetchone()
+    return bool(row and row["ok"])
+
+
 def outlook_links(conn: Connection, principal: Principal, items: Sequence[Any]) -> None:
     """Keep ``web_link`` only where it opens for this reader.
 
@@ -686,15 +694,20 @@ def outlook_links(conn: Connection, principal: Principal, items: Sequence[Any]) 
         for i in others:
             put(i, None)
         return
-    rows = conn.execute(
-        "SELECT src.communication_id::text AS id, min(pc.source_url) AS link"
+    sql = (
+        "SELECT communication_id::text AS id, source_url AS link"
+        " FROM own_copy_links(%(ids)s::uuid[], %(me)s)"
+        if _own_copy_lookup(conn)
+        else "SELECT src.communication_id::text AS id, min(pc.source_url) AS link"
         " FROM published_email_messages src"
         " JOIN published_email_messages mine ON mine.internet_message_id = src.internet_message_id"
         "  AND lower(mine.mailbox_address) = %(me)s"
         " JOIN published_communications pc ON pc.id = mine.communication_id"
         " WHERE src.communication_id = ANY(%(ids)s::uuid[]) AND src.internet_message_id IS NOT NULL"
-        " GROUP BY src.communication_id",
-        {"me": me, "ids": sorted({str(get(i, "communication_id")) for i in others})},
+        " GROUP BY src.communication_id"
+    )
+    rows = conn.execute(
+        sql, {"me": me, "ids": sorted({str(get(i, "communication_id")) for i in others})}
     ).fetchall()
     links = {r["id"]: r["link"] for r in rows}
     for i in others:
@@ -1428,6 +1441,7 @@ def _listing_rows_views(
     with ``labels`` the candidates come from the label index (0021); without
     ``ids`` or ``labels``, the newest 500 are picked first when ``extra_where``
     does not use cl, else the emails in scope."""
+    extra_where = sender_from_views(extra_where)
     params = _params(auth, filters) | extra
     lookup = bool(labels or filters.label) and _label_lookup(conn)
     if labels is None and filters.label is not None:
@@ -1576,13 +1590,15 @@ ROUTED_WHERE = """AND EXISTS (SELECT 1 FROM published_action_routes ar
 
 # The rule used when the person has no profile (see list_actionable); aliases pc,
 # e (email message) and cl (classification), parameters from action_rule_params.
+# pc.sender is a column of the set-based rows (an email has one 'from'): looking it
+# up again in published_participants for every email took most of list_actionable's
+# time (2026-12-15: 9 to 27 s, about 1 s from the column). The views have no such
+# column, so their queries put the lookup in its place (sender_from_views).
 ACTION_RULE_WHERE = """AND cl.yes_labels && %(action_labels)s::text[]
    AND NOT (cl.yes_labels || cl.uncertain_labels) && %(bulk)s::text[]
-   AND NOT EXISTS (
-       SELECT 1 FROM published_participants fp
-       WHERE fp.communication_id = pc.id AND fp.role = 'from'
-         AND (fp.email_normalized ~ %(automated)s
-              OR fp.email_normalized = ANY(%(people)s::text[])))
+   AND (pc.sender IS NULL
+        OR NOT (pc.sender ~ %(automated)s
+                OR coalesce(pc.sender = ANY(%(people)s::text[]), false)))
    AND (%(people)s::text[] IS NULL OR cl.action_for && %(people)s::text[]
         OR (cardinality(cl.action_for) = 0
             AND e.mailbox_address = ANY(%(people)s::text[])
@@ -1590,6 +1606,15 @@ ACTION_RULE_WHERE = """AND cl.yes_labels && %(action_labels)s::text[]
             AND (SELECT array_agg(tp.email_normalized) FROM published_participants tp
                  WHERE tp.communication_id = pc.id AND tp.role = 'to')
                 <@ %(people)s::text[]))"""
+
+
+def sender_from_views(where: str) -> str:
+    """``where`` for a query on the published_* views (before migration 0031)."""
+    return where.replace(
+        "pc.sender",
+        "(SELECT vs.email_normalized FROM published_participants vs"
+        " WHERE vs.communication_id = pc.id AND vs.role = 'from' LIMIT 1)",
+    )
 
 
 def action_rule_params(people: list[str] | None) -> dict[str, Any]:
