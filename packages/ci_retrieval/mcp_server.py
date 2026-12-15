@@ -36,12 +36,15 @@ import anyio
 import anyio.to_thread
 import httpx
 from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import BlobResourceContents, EmbeddedResource, TextContent
 from psycopg.errors import QueryCanceled
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ci_core.db import Connection, pooled
@@ -1185,6 +1188,8 @@ def build_http_app(
             validate_token_resource=False,
             client_registration_options=registration,
         ),
+        # No `subscriptions/listen`, and tool-list changes are not advertised (_NoListening).
+        subscriptions=False,
         **auth_options,
     )
     if broker is not None:
@@ -1198,10 +1203,36 @@ def build_http_app(
         json_response=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
+    # Last in the list is innermost: after the token was checked, before the MCP app.
+    app.user_middleware.append(Middleware(_NoListening))
     if broker is not None:
         app.add_middleware(BasicClientId)
     app.add_middleware(_RequestLog)
     return app
+
+
+class _NoListening:
+    """Declines a signed-in client's ``GET /mcp``, which asks to listen for messages
+    the server sends on its own. This server sends none, and the Functions host ends a
+    connection held open after 2 minutes by restarting the worker, which drops the
+    requests running beside it. The MCP specification's answer for a server without
+    such a stream is 405. Without a valid token the sign-in challenge (401) still comes.
+    The 2026-07-28 protocol listens with ``subscriptions/listen`` instead, which
+    ``build_http_app`` leaves out (``subscriptions=False``)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] == "GET"
+            and scope["path"].rstrip("/") == "/mcp"
+            and isinstance(scope.get("user"), AuthenticatedUser)
+        ):
+            await Response(status_code=405, headers={"Allow": "POST"})(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 class _RequestLog:

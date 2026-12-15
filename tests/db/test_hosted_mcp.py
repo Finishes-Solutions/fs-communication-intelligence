@@ -308,6 +308,71 @@ def test_served_through_the_azure_functions_adapter(app: Any) -> None:
     assert len(tools["result"]["tools"]) == 15
 
 
+def test_listening_connections_are_declined_at_once(app: Any) -> None:
+    """This server never sends anything on its own, and under Azure Functions a
+    connection held open is ended by the 2-minute limit, which restarts the worker
+    and drops the requests running beside it. Both ways of listening (GET on older
+    protocol versions, ``subscriptions/listen`` on 2026-07-28) are answered at once."""
+    middleware = func.AsgiMiddleware(app)  # type: ignore[no-untyped-call]
+    modern = "2026-07-28"
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": modern,
+        "io.modelcontextprotocol/clientInfo": {"name": "pytest", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+    async def send(
+        verb: str,
+        body: dict[str, Any] | None = None,
+        bearer: str | None = None,
+        extra: dict[str, str] | None = None,
+    ) -> func.HttpResponse:
+        headers = dict(MCP_HEADERS) | (extra or {})
+        if bearer:
+            headers["Authorization"] = f"Bearer {bearer}"
+        request = func.HttpRequest(
+            verb, f"{BASE}/mcp", headers=headers, body=json.dumps(body).encode() if body else b""
+        )
+        response: func.HttpResponse = await asyncio.wait_for(middleware.handle_async(request), 5)
+        return response
+
+    async def call(method: str, params: dict[str, Any]) -> func.HttpResponse:
+        return await send(
+            "POST",
+            rpc(method, params | {"_meta": meta}),
+            token(),
+            {"MCP-Protocol-Version": modern, "Mcp-Method": method},
+        )
+
+    async def scenario() -> None:
+        assert await middleware.notify_startup()  # type: ignore[no-untyped-call]
+        try:
+            # Without a token the sign-in challenge still comes first.
+            anonymous = await send("GET")
+            assert anonymous.status_code == 401
+            assert "resource_metadata=" in anonymous.headers["www-authenticate"]
+            declined = await send("GET", bearer=token())
+            assert (declined.status_code, declined.headers["allow"]) == (405, "POST")
+            # 2026-07-28: not offered, and refused as an unknown method.
+            offered = await call("server/discover", {})
+            assert offered.status_code == 200, offered.get_body()
+            capabilities = json.loads(offered.get_body())["result"]["capabilities"]
+            assert not capabilities["tools"].get("listChanged")
+            listen = await call(
+                "subscriptions/listen", {"notifications": {"toolsListChanged": True}}
+            )
+            assert listen.status_code == 404
+            assert json.loads(listen.get_body())["error"]["code"] == -32601
+            # Ordinary requests are unchanged on both.
+            tools = await call("tools/list", {})
+            assert len(json.loads(tools.get_body())["result"]["tools"]) == 15
+            assert (await send("POST", INIT, token())).status_code == 200
+        finally:
+            await middleware.notify_shutdown()  # type: ignore[no-untyped-call]
+
+    asyncio.run(scenario())
+
+
 def test_threads_stats_risks_and_date_filters(app: Any, database_ready: str) -> None:
     with TestClient(app, base_url=BASE) as client:
         found = call_tool(client, token(), "search_email", {"query": "change order"})

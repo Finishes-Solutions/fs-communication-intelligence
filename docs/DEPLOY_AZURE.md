@@ -335,6 +335,16 @@ Inside one transaction a statement can run up to 1 second past the 50. The limit
 
 Each tool call also logs its name and time (no arguments): `mcp tool email_stats ok in 812 ms`. The outcome is `ok`, `too_slow` or `error`. In the 7 days to 2026-11-18 these lines, and the `search timings` lines below, never reached Application Insights, while the `mcp request` lines from the same code did. The likely cause: tools run in a worker thread, and the Functions Python worker ties a log line to its request through the running task or, in a thread, through thread-local storage that the code must set (Microsoft, [Logging from background threads](https://learn.microsoft.com/azure/azure-functions/functions-reference-python#logging-from-background-threads), read 2026-11-18). Now the `mcp tool` line is logged outside the thread, and the thread is given the request's invocation id for the lines logged inside it. Tested locally with a stand-in for the worker's storage. **Not verified in Azure:** that the lines now arrive, that the Python 3.14 worker uses this storage, and that the calls that ended at the host's 2-minute limit were inside a tool at all. After the deploy, run the query below. If it returns no rows while tools are in use, the cause is something else.
 
+**Calls that ended at the 2-minute limit (2026-12-15).** They were mostly not tools. Some AI clients open a connection just to listen for messages this server never sends, and the Functions host ends any request after 2 minutes by restarting the worker, which also drops the requests running beside it. In the 7 days to 2026-12-15, 661 of 663 `GET /mcp` requests failed, almost all at that limit, and 189 POSTs failed: 171 at the limit and 18 quickly, every one of those 18 during such a restart. The server now declines listening at once: 405 for a signed-in `GET /mcp`, and "method not found" for `subscriptions/listen` (protocol 2026-07-28), which it no longer advertises. That the 171 POSTs were `subscriptions/listen` is inferred, not logged. To check after a deploy (no new `stuck` rows expected; 405 on GET is normal):
+
+```kusto
+requests
+| where cloud_RoleName has "srch"
+| summarize calls = count(), stuck = countif(duration > 119000), failed = countif(toint(resultCode) >= 499)
+    by bin(timestamp, 1h), method = tostring(customDimensions.HttpMethod), resultCode
+| order by timestamp desc
+```
+
 To see which tools are slow or stopped:
 
 ```kusto
