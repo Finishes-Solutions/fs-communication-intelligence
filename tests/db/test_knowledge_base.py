@@ -620,6 +620,12 @@ def _knowledge_reads(db: str) -> dict[str, Any]:
             listed = kb.find_knowledge(conn, principal, limit=100)
             out[f"{who}:list"] = listed
             out[f"{who}:query"] = kb.find_knowledge(conn, principal, "example", limit=100)
+            for q in ("ridge", "COMMUNITY bank", "@", "a", "100%", "no such name"):
+                out[f"{who}:query:{q}"] = kb.find_knowledge(conn, principal, q, limit=100)
+            out[f"{who}:query:kind"] = kb.find_knowledge(conn, principal, "a", kind="property")
+            out[f"{who}:query:since"] = kb.find_knowledge(
+                conn, principal, "a", since=datetime(2026, 10, 20, tzinfo=UTC)
+            )
             out[f"{who}:person"] = kb.find_knowledge(conn, principal, kind="person")
             out[f"{who}:since"] = kb.find_knowledge(
                 conn, principal, since=datetime(2026, 10, 20, tzinfo=UTC)
@@ -642,13 +648,14 @@ def test_fast_and_view_paths_agree(ready: str, monkeypatch: pytest.MonkeyPatch) 
     """The index-first functions (migration 0022) and the views give the same
     answers, so the pages are right before and after the migration is applied."""
     with connect(dbname=ready, role="ci_search") as conn:
-        assert kb._Source(conn).fast
+        assert kb._Source(conn).fast and kb._Source(conn).matching
     fast = _knowledge_reads(ready)
 
     class Views(kb._Source):
         def __init__(self, conn: Connection) -> None:
             super().__init__(conn)
             self.fast = False
+            self.matching = False
 
     monkeypatch.setattr(kb, "_Source", Views)
     slow = _knowledge_reads(ready)
@@ -657,6 +664,57 @@ def test_fast_and_view_paths_agree(ready: str, monkeypatch: pytest.MonkeyPatch) 
         assert fast[key] == slow[key], key
     assert fast["reader:list"]["results"] and fast["reader:graph"]["links"]
     assert any(v and v.get("facts") for k, v in fast.items() if ":profile:" in k)
+
+
+def test_a_lookup_finds_new_spellings_and_only_published_mail(ready: str) -> None:
+    """Migration 0043: the trigger records a new spelling, a withdrawn email's mention
+    is not returned through it, and only the search role may call the function."""
+    signature = "ci.published_kg_mentions_matching(text, text[], timestamptz)"
+    matching = "SELECT communication_id FROM published_kg_mentions_matching(%s)"
+    with connect(dbname=ready) as conn:
+        bank = entity_id(ready, "community bank", "organization")
+        row = required(
+            conn.execute(
+                "SELECT c.id, c.active_version_id AS v FROM communications c"
+                " JOIN published_communications pc ON pc.id = c.id"
+                " WHERE NOT EXISTS (SELECT 1 FROM kg_mentions m"
+                "   WHERE m.version_id = c.active_version_id AND m.entity_id = %s)"
+                " ORDER BY c.id LIMIT 1",
+                (bank,),
+            ).fetchone()
+        )
+        assert conn.execute(matching, ("zebra lending",)).fetchall() == []
+        for _ in range(2):
+            conn.execute(
+                "INSERT INTO kg_mentions (version_id, entity_id, written)"
+                " VALUES (%s, %s, 'Zebra Lending Desk') ON CONFLICT DO NOTHING",
+                (row["v"], bank),
+            )
+        spelled = "SELECT count(*) AS n FROM kg_spellings WHERE written = 'Zebra Lending Desk'"
+        assert required(conn.execute(spelled).fetchone())["n"] == 1
+        found = {r["communication_id"] for r in conn.execute(matching, ("ZEBRA lend",))}
+        assert row["id"] in found
+        conn.execute(
+            "UPDATE communications SET active_version_id = NULL WHERE id = %s", (row["id"],)
+        )
+        assert row["id"] not in {r["communication_id"] for r in conn.execute(matching, ("zebra",))}
+        allowed = {
+            role: required(
+                conn.execute(
+                    "SELECT has_function_privilege(%s, %s, 'EXECUTE') AS run,"
+                    " has_table_privilege(%s, 'ci.kg_spellings', 'SELECT') AS read",
+                    (role, signature, role),
+                ).fetchone()
+            )
+            for role in ("ci_search", "ci_ingest", "ci_operator")
+        }
+        assert {r: a["run"] for r, a in allowed.items()} == {
+            "ci_search": True,
+            "ci_ingest": False,
+            "ci_operator": False,
+        }
+        assert not any(a["read"] for a in allowed.values())
+        conn.rollback()
 
 
 def test_fast_functions_return_only_published_mail(ready: str) -> None:

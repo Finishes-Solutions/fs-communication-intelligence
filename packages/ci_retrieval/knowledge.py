@@ -62,6 +62,17 @@ _MENTIONS_OF = """
     WHERE {auth}
       AND (%(kind)s::text IS NULL OR km.kind = %(kind)s)"""
 
+# The same rows for the entries whose name, spelling or address contains %(q)s only
+# (migration 0043), found in the short list of spellings instead of in every mention.
+_MENTIONS_MATCHING = """
+    SELECT km.entity_id, km.kind, km.key, km.name_override, km.written, km.detail,
+           km.detail_override, km.communication_id, km.occurred_at, km.msg COLLATE "C" AS msg
+    FROM published_kg_mentions_matching(
+             %(q)s::text,
+             CASE WHEN %(kind)s::text IS NOT NULL THEN ARRAY[%(kind)s::text] END,
+             %(since)s::timestamptz) km
+    WHERE {auth}"""
+
 # Every entity in the messages that mention entity %(id)s.
 _WITH_ENTITY = (
     "AND km.communication_id IN"
@@ -69,6 +80,7 @@ _WITH_ENTITY = (
 )
 
 _FAST = "ci.published_kg_mentions_of(bigint[], bigint, text[], timestamptz)"
+_MATCHING = "ci.published_kg_mentions_matching(text, text[], timestamptz)"
 
 
 class _Source:
@@ -83,14 +95,23 @@ class _Source:
             conn.execute(
                 "SELECT set_config('work_mem', '64MB', true) IS NOT NULL AS mem,"
                 " to_regprocedure(%s) IS NOT NULL AS fast,"
+                " to_regprocedure(%s) IS NOT NULL AS matching,"
                 " EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'ci'"
                 "   AND table_name = 'published_kg_mentions'"
                 "   AND column_name = 'detail_override') AS override",
-                (_FAST,),
+                (_FAST, _MATCHING),
             ).fetchone()
         )
         self.fast: bool = row["fast"]
+        self.matching: bool = row["matching"]
         self.override: bool = row["override"]
+
+    def mentions_matching(self) -> str:
+        """The caller's authorized mentions, at least of every entry that matches %(q)s
+        (all entries before migration 0043: the caller still compares the names)."""
+        if self.matching:
+            return _MENTIONS_MATCHING.format(auth=_AUTH.format(a="km"))
+        return self.mentions()
 
     def mentions(self, *, roots: str | None = None, near: bool = False, kinds: bool = False) -> str:
         """The caller's authorized mentions, of the entries in the bigint[] SQL
@@ -315,6 +336,7 @@ def find_knowledge(
             if q is not None
             else ""
         )
+        source = src.mentions_matching() if q is not None else src.mentions()
         found = "m0 JOIN hits USING (entity_id)" if q is not None else "m0"
         p = params | {"q": q, "limit": limit}
         rows: list[dict[str, Any]]
@@ -324,7 +346,7 @@ def find_knowledge(
             described, _ = _described(
                 conn,
                 f"""
-                m0 AS MATERIALIZED ({src.mentions()}){hits},
+                m0 AS MATERIALIZED ({source}){hits},
                 top AS (
                     SELECT entity_id FROM ({_COUNTS.format(source=found)}) c
                     ORDER BY messages DESC, last_seen DESC, entity_id LIMIT %(limit)s),
@@ -344,7 +366,7 @@ def find_knowledge(
         else:
             rows = conn.execute(
                 f"""
-                WITH m0 AS MATERIALIZED ({src.mentions()}){hits}
+                WITH m0 AS MATERIALIZED ({source}){hits}
                 SELECT * FROM ({_COUNTS.format(source=found)}) c
                 ORDER BY messages DESC, last_seen DESC, entity_id LIMIT %(limit)s
                 """,  # noqa: S608 - fragments are constants; values are bound parameters
