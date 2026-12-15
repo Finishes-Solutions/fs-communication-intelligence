@@ -21,6 +21,7 @@ from ci_retrieval.identity import READER_ALL, Principal
 
 PAT = "pat.example@finishessolutions.example"
 MORGAN = "morgan.lee@finishessolutions.example"
+SINCE = datetime(2026, 8, 29, tzinfo=UTC)  # before every fixture email
 READER = Principal("reader-oid", None, (READER_ALL,))
 INVOICE = "Invoice 4471 for Lot 12 grading - payment due Friday"
 
@@ -111,10 +112,10 @@ def test_every_published_version_gets_a_decision_per_person(ready: dict[str, Any
 
 def test_person_list_comes_from_the_person_check(ready: dict[str, Any]) -> None:
     with connect(dbname=ready["db"], role="ci_search") as conn:
-        report = retrieval.list_actionable(conn, READER, person=PAT, hours=24 * 60)
-        by_key = retrieval.list_actionable(conn, READER, person="pat", hours=24 * 60)
+        report = retrieval.list_actionable(conn, READER, person=PAT, since=SINCE)
+        by_key = retrieval.list_actionable(conn, READER, person="pat", since=SINCE)
         no_profile = retrieval.list_actionable(
-            conn, READER, person="ap@finishessolutions.example", hours=24 * 60
+            conn, READER, person="ap@finishessolutions.example", since=SINCE
         )
     assert report["person_check"] == {"key": "pat", "name": "Pat Example"}
     assert INVOICE in {a["subject"] for a in report["actions"]}
