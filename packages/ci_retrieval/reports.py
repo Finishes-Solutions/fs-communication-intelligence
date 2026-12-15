@@ -40,6 +40,7 @@ from ci_retrieval.search import (
     outlook_links,
     person_profile,
     rows_source,
+    sender_from_views,
     shown_name_map,
     shown_names,
 )
@@ -145,7 +146,7 @@ def _report_messages(
     migration 0031 is applied (from the label index when the dataset or the
     filter names labels), else through the views."""
     if not fast_reads(conn):
-        return _messages(where, keep_copies), {}
+        return _messages(sender_from_views(where), keep_copies), {}
     labels: list[str] | None = None
     if dataset == "risks":
         labels = list(RISK_LABELS)

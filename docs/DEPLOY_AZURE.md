@@ -383,6 +383,18 @@ Tested locally on the synthetic fixtures only. Not verified in Azure:
 - **How long a recount takes on the real data.** It runs the same six counts the pages ran, at most once per 5 minutes while runs keep finishing instead of once per load; the planning estimate is 8 to 10 seconds added to the tick that recounts, which is a guess until measured. An idle tick only checks `ops_runs` for a finished run.
 - **That the migrating login can read the six counting views.** The recount runs as the login that applied the migration. Locally a login with no superuser and read access to the schema is enough. If the `SELECT ci.refresh_ops_counts(changed => true);` above fails with permission denied, the views belong to another login: ask before changing any grant.
 
+**Own copies, short periods and the sender check (migration 0042, 2026-12-15).** `list_actionable` took about 28 seconds from AI tools and sometimes hit its time limit. Measured on the dev server (E8ds_v5, 1.25 million emails), none of it was the amount of mail asked for:
+
+- *The sender check.* The rule that drops automated senders looked the sender up again for every email, 9 to 27 seconds. It now reads the sender the row already has: about 1 second. This part is code only.
+- *The Outlook link.* Finding the reader's own copy of each listed email built the published state of every email: 3 seconds on every list, thread and opened email, and more than 40 seconds for a reader whose own mailbox holds copies. `ci.own_copy_links` starts from the listed emails instead: 0.05 seconds.
+- *A period with both a start and an end.* For the last 7 days with an end date the database chose a slow plan, 17.4 seconds. `ci.published_window` now finds the emails of a period of up to 31 days first: 1.4 seconds.
+
+The rows are the same as before (compared on the live data in a transaction that was rolled back, and in `tests/db/test_own_copies_and_periods.py`). Apply it, signed in as `svc_automation@` (functions only, a few seconds); until then the code uses the old link lookup:
+
+```bash
+git pull && make azure-migrate AZ_PSQL=psql
+```
+
 **A list page reads about a page of emails (migration 0039, 2026-11-18).** Since 0031 a list (`list_email`, the console's Messages, the action items and risks of `list_actionable`) read every published email of its period and then kept the newest the reader may see. With no period, that was every email, for page one as for page ten. Migration 0039 adds `ci.published_page`: it hands back only the newest emails, 200 for a normal page (three times the page, at least 200, at most 20,000). Who may read what is still checked in the same database statement, before anything leaves the database, exactly as before. Page N costs the emails up to that page, not the whole period.
 
 Some lists skip this and read the old way from the start, at exactly today's cost: readers who see only risks, readers whose only access is their own mailbox, readers with reader limits, and lists filtered by property or entity. Every other list makes one read of the newest `max(200, 3 x need)` emails (with a mailbox filter and no start date, one per look-back period: 3, 30 and 365 days, then all), and when that does not fill the page it reads the old way. So a narrow list (a rare label, one person's action items) costs today's cost plus at most one read of `max(200, 3 x need)` rows, and the skipped cases cost exactly today's (Cody, 2026-11-18: ship this, measure which narrow lists people use before doing more).
