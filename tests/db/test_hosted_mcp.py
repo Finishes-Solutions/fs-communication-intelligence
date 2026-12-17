@@ -836,3 +836,55 @@ def test_lines_logged_inside_a_tool_belong_to_the_azure_invocation(app: Any) -> 
     (tool_line,) = [s for s in seen if s[0] == "mcp tool"]
     assert tool_line[1] == loop_thread
     assert (probe_thread, left_behind) == (timings[1], None)
+
+
+def audit_rows(database: str, oid: str) -> list[dict[str, Any]]:
+    with connect(dbname=database) as conn:
+        return conn.execute(
+            "SELECT action, source, actor_address, request FROM audit_events"
+            " WHERE actor_id = %s ORDER BY id",
+            (oid,),
+        ).fetchall()
+
+
+def test_tool_calls_are_recorded_with_what_was_asked(
+    app: Any, database_ready: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The activity log (migration 0044): each tool call's audit row says it came
+    from an AI platform and what was asked. The words never reach the logs."""
+    caplog.set_level("DEBUG")
+    asker = token(oid="asker-oid", preferred_username="Asker@FinishesSolutions.example")
+    with TestClient(app, base_url=BASE) as client:
+        call_tool(client, asker, "search_email", {"query": "retainage on lot twelve", "limit": 3})
+        call_tool(client, asker, "list_email", {"sender": "nobody@example.example"})
+    rows = audit_rows(database_ready, "asker-oid")
+    assert [(r["action"], r["source"]) for r in rows] == [("search", "mcp"), ("list_email", "mcp")]
+    assert {r["actor_address"] for r in rows} == {"asker@finishessolutions.example"}
+    assert rows[0]["request"] == {
+        "call": "search_email",
+        "args": {"query": "retainage on lot twelve", "limit": 3},
+    }
+    assert rows[1]["request"]["args"]["sender"] == "nobody@example.example"
+    assert not any("retainage" in r.getMessage() for r in caplog.records)
+
+
+def test_what_was_asked_is_not_recorded_when_turned_off(database_ready: str) -> None:
+    settings = Settings(
+        deployment_environment="development",
+        attachment_unsupported_policy="publish_partial",
+        entra_tenant_id=TENANT,
+        search_public_url=BASE,
+        search_api_client_id=API_ID,
+        search_api_app_id_uri=API_URI,
+        audit_request_days=0,
+    )
+    quiet = build_http_app(
+        settings,
+        FakeEmbedder(),
+        verifier=VERIFIER,
+        connector=lambda: connect(dbname=database_ready, role="ci_search"),
+    )
+    with TestClient(quiet, base_url=BASE) as client:
+        call_tool(client, token(oid="quiet-oid"), "search_email", {"query": "private words"})
+    rows = audit_rows(database_ready, "quiet-oid")
+    assert [(r["action"], r["source"], r["request"]) for r in rows] == [("search", "mcp", None)]

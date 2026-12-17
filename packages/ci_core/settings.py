@@ -207,6 +207,10 @@ class Settings(BaseSettings):
     # Download links for agents (ci_retrieval.file_links, migration 0033): how long a
     # link opens without sign-in. Links are bearer secrets; keep this short.
     file_link_minutes: float = Field(default=15.0, gt=0, le=60)
+    # Activity log (ci_retrieval.activity, migration 0044): how many days a row keeps
+    # what was asked (search words and other arguments). 0 = never recorded. Who,
+    # when, the action and the ids returned are kept regardless.
+    audit_request_days: int = Field(default=90, ge=0, le=3650)
     # Largest file the MCP tool get_file returns inside its answer (embedded, base64);
     # larger files get a download link instead. Platforms may refuse less.
     mcp_inline_file_max_bytes: int = Field(default=4_000_000, ge=0, le=20_000_000)

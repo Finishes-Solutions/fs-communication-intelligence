@@ -811,6 +811,32 @@ bash scripts/azure/people.sh add svc_amp@finishessolutions.com risks
 
 "Keep searchable" changes stored mail at once and every new matching email before it is published: it stays in search, lists and the knowledge base, but is in no risk list, risk chart, action list or count. Removing the rule restores the AI's original answers. "Do not process at all" applies only to mail processed after the rule is added; such mail is not searchable (`ci process --retry-skipped` processes it in full later). The email's AI summary is not rewritten, so a search result can still show its risk line.
 
+### Activity log
+
+*(Matthew, 2026-12-17; migration 0044.)* The console's **Activity** page (sidebar, console admins only) lists every time someone searched, listed or opened mail: from an AI tool (Claude, ChatGPT, Copilot, AMP), the console, or a download link.
+
+| Column | Meaning |
+|---|---|
+| Person | Their sign-in address. Entries from before this page was added carry only an ID; they are named once that person makes another call. |
+| From | AI Tool, Console or Download Link. Empty for entries from before the page was added. |
+| Action | Searched, Opened an email, Read a file's text, and so on. |
+| Asked | The search words and filters (the tool's arguments, or the console page's address). Recorded from the day migration 0044 is applied. |
+| Returned | How many emails came back. Click the row to list them; you see the ones your own access allows. |
+
+Filter by person, where the call came from, action, dates, or words someone searched for.
+
+What to know:
+
+- **Search words are kept 90 days**, then deleted from the entry (`AUDIT_REQUEST_DAYS` on the search, admin and ingestion apps; 0 turns recording off). Who, when, the action and which emails came back are kept. The ingestion app does the deleting on its timer, so it must be running.
+- **Searches made before the migration cannot be recovered.** The entries exist (back to 2026-10-28) without the words.
+- **AMP is one sign-in.** Every AMP agent appears as the account AMP signed in with, not as the person who asked.
+- **People are told.** The AI tools' connection page and the tool instructions say that calls are recorded and can be reviewed by administrators.
+- The log is in PostgreSQL (`audit_events`), not in Application Insights; search words are never written to logs.
+
+Turn it on: apply the migration signed in as `svc_automation@` (`make azure-migrate`); merging to `main` deploys the three apps. Until the migration is applied the page says it is not turned on, and everything else works as before.
+
+**Direct access.** The People page also shows a **Direct Access** card when an account was given reading access in the database (`ci grant add`) instead of by a role. Such an account reads every enrolled mailbox from the AI tools and is in no Microsoft Entra list, so `people.sh list` does not show it. **Remove** ends the grant; anything that signs in as that account (AMP, if it uses it) then returns no mail unless the account also holds a role.
+
 ### Action items in two steps, and person profiles
 
 1. **Step 1, the classifier,** tags whether an email asks *someone* to act (`action_required`, `approval_required`). It is told to say no for FYI, newsletters, marketing, automated notifications and requests to a whole group.

@@ -1705,3 +1705,116 @@ def test_file_previews(client: TestClient) -> None:
     bad = f"/api/messages/{detail['communication_id']}/files/{'0' * 64}/preview"
     assert client.get(bad, headers=auth()).status_code == 404
     assert "media-src blob:" in client.get("/", headers=auth()).headers["content-security-policy"]
+
+
+def test_activity_log_shows_who_asked_what(client: TestClient, database_ready: str) -> None:
+    """The Activity page (migration 0044): every retrieval call with who made it,
+    from where, what was asked and the emails it returned. Console admins only."""
+    vera = auth(
+        oid="vera-oid",
+        roles=[READER_ALL, VIEWER_ROLE],
+        preferred_username="Vera.Viewer@FinishesSolutions.example",
+    )
+    searched = client.get("/api/messages?q=change+order+lease&since_days=0", headers=vera)
+    assert searched.status_code == 200 and searched.json()["results"]
+    assert client.get("/api/activity", headers=vera).status_code == 403
+
+    log = client.get("/api/activity?person=vera-oid", headers=auth()).json()
+    assert log["ready"] is True and log["request_days"] == 90
+    first = log["events"][0]
+    assert (first["action"], first["source"]) == ("search", "console")
+    assert first["address"] == "vera.viewer@finishessolutions.example"
+    assert first["request"] == {
+        "call": "/api/messages",
+        "args": {"q": "change order lease", "since_days": "0"},
+    }
+    assert first["emails"] == len(searched.json()["results"]) > 0
+    person = next(p for p in log["people"] if p["actor_id"] == "vera-oid")
+    assert person["address"] == first["address"] and person["searches"] >= 1
+    assert "search" in log["actions"]
+
+    def found(query: str) -> list[dict[str, Any]]:
+        answer = client.get(f"/api/activity?person=vera-oid&{query}", headers=auth())
+        assert answer.status_code == 200, answer.text
+        events: list[dict[str, Any]] = answer.json()["events"]
+        return events
+
+    assert found("q=CHANGE+ORDER") and not found("q=words-nobody-searched")
+    assert found("source=console") and not found("source=mcp")
+    assert found("action=search") and not found("action=get_thread")
+    assert not found("to=2020-01-01") and found("from=2020-01-01")
+    assert client.get("/api/activity?source=elsewhere", headers=auth()).status_code == 400
+
+    # The emails that search returned, read through the admin's own access.
+    emails = client.get(f"/api/activity/{first['id']}", headers=auth()).json()
+    assert emails["returned"] == first["emails"]
+    assert {e["communication_id"] for e in emails["emails"]} <= {
+        r["communication_id"] for r in searched.json()["results"]
+    }
+    assert emails["emails"] and emails["emails"][0]["subject"]
+    assert client.get("/api/activity/999999999", headers=auth()).status_code == 404
+    assert client.get("/api/activity/abc", headers=auth()).status_code == 404
+
+    # A request body is never recorded (it can hold pasted email text).
+    client.post("/api/reports/preview", headers=vera, json={"dataset": "messages"})
+    preview = found("action=report_preview")[0]
+    assert preview["request"] == {"call": "/api/reports/preview", "args": {}}
+
+    with connect(dbname=database_ready) as conn:
+        # A row written before the migration has only the object id: it is named
+        # from the person's later rows.
+        conn.execute(
+            "INSERT INTO audit_events (actor_type, actor_id, action, details, occurred_at)"
+            " VALUES ('user', 'vera-oid', 'get_thread', '{}', now() - interval '200 days')"
+        )
+        conn.commit()
+    old = found("action=get_thread")[0]
+    assert old["address"] == first["address"] and old["source"] is None and old["request"] is None
+    assert found("source=unknown")[0]["id"] == old["id"]
+
+    # What was asked is emptied after the retention period; the row stays.
+    with connect(dbname=database_ready) as conn:
+        conn.execute(
+            "UPDATE audit_events SET occurred_at = now() - interval '91 days' WHERE id = %s",
+            (first["id"],),
+        )
+        conn.commit()
+    with connect(dbname=database_ready, role="ci_ingest") as conn:
+        assert ops.purge_audit_requests(conn, 90) == 1
+        assert ops.purge_audit_requests(conn, 90) == 0
+        conn.commit()
+    aged = next(e for e in found("action=search") if e["id"] == first["id"])
+    assert aged["request"] is None and aged["emails"] == first["emails"]
+    assert preview["id"] in {e["id"] for e in found("q=reports")}  # newer rows are kept
+
+
+def test_people_page_lists_direct_database_grants(client: TestClient, database_ready: str) -> None:
+    """Reading access given with `ci grant add` is in no Entra list; the People
+    page shows it and can end it."""
+    with connect(dbname=database_ready) as conn:
+        conn.execute(
+            "INSERT INTO access_grants (corpus_id, principal_type, principal_id, granted_by)"
+            " SELECT id, 'entra_user', 'svc-oid', 'pytest' FROM corpora LIMIT 1"
+        )
+        conn.commit()
+    viewer = auth(oid="viewer-oid", roles=[READER_ALL, VIEWER_ROLE])
+    assert client.get("/api/direct-grants", headers=viewer).status_code == 403
+    listed = client.get("/api/direct-grants", headers=auth()).json()["direct_grants"]
+    assert [(g["principal_id"], g["granted_by"], g["address"]) for g in listed] == [
+        ("svc-oid", "pytest", None)
+    ]
+    # The grant alone reads mail, and that call names the account from then on.
+    svc = auth(oid="svc-oid", roles=[ADMIN_ROLE], preferred_username="Svc@Finishes.example")
+    assert client.get("/api/messages?since_days=0", headers=svc).json()["results"]
+    listed = client.get("/api/direct-grants", headers=auth()).json()["direct_grants"]
+    assert listed[0]["address"] == "svc@finishes.example"
+
+    remove = {"action": "remove", "id": listed[0]["id"]}
+    assert client.post("/api/direct-grants", headers=viewer, json=remove).status_code == 403
+    assert client.post("/api/direct-grants", headers=auth(), json={"id": "x"}).status_code == 400
+    gone = client.post("/api/direct-grants", headers=auth(), json=remove)
+    assert gone.status_code == 200 and gone.json()["direct_grants"] == []
+    assert client.post("/api/direct-grants", headers=auth(), json=remove).status_code == 400
+    assert client.get("/api/messages?since_days=0", headers=svc).json()["results"] == []
+    revoked = latest_audit(database_ready, "grant_revoke")
+    assert revoked is not None and revoked["details"] == {"principal": "svc-oid"}

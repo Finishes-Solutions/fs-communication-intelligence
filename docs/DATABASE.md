@@ -118,7 +118,7 @@ RETURNING used;   -- no row returned = wait for the next window
 |---|---|---|---|
 | `ci_ingest` | Ingestion app | Read all; write evidence, email metadata, jobs, checkpoints, budgets, decisions; record observed scope state; append audit | Change mode, scope approvals, reader grants or exclusions |
 | `ci_search` | Search app | Read `published_*` views, `access_grants`, `corpora`, `runtime_config`; append audit | Read base tables (`chunks`, `email_messages`, …), so it can never see unpublished, excluded or tombstoned content |
-| `ci_operator` | `admin_mode` function and administrators | Manage mode, connections, scopes, corpora, grants, exclusions and budgets | Read evidence content |
+| `ci_operator` | `admin_mode` function and administrators | Manage mode, connections, scopes, corpora, grants, exclusions and budgets; read the audit log (migration 0044) | Read evidence content |
 | Migration principal | GitHub migration job | Own the schema | Be used at runtime |
 
 In Azure, each managed identity is created as a database principal with `pgaadauth_create_principal` and then granted membership in its role. The local checks confirm the denials above.
@@ -149,7 +149,8 @@ In Azure, each managed identity is created as a database principal with `pgaadau
 | Email date range | view `ops_email_range` (`0028_email_date_range.sql`): received date of the oldest and newest stored email in the active dataset (two index lookups on `communications_occurred`), for `ci_operator` | Admin console Overview tiles **Latest Email** / **Oldest Email**; counts every captured mailbox copy, processed or not. Timestamps only |
 | Risk-only access | `reader_risk_fields` (`0029_risk_only_access.sql`): per sign-in address, which fields of each risk email a `Communications.Reader.Risks` account is shown (date, property, category, summary, rating, sender_domain, subject, sender, documents); no row = counts only. `ci.risk_fields(reader)` (SECURITY DEFINER) gives `ci_search` the caller's own row only | Risk-only callers are narrowed to published `project_risk` emails in `_AUTH` for every query; `ci_retrieval.risk_access` cuts answers to the chosen fields and never returns links or email text |
 | Mail rules | `mail_rules` (`0030_mail_rules.sql`): subject contains + optional sender, effect `quiet` or `skip`; `classification_labels.muted_from` and `action_routes.muted_from` hold the AI's original decision while a quiet rule applies. `ci.apply_mail_rules(version)` (SECURITY DEFINER) mutes matching emails and restores those that no longer match; `ci.mail_rule_for`, `ci.mail_rule_matches` | Quiet: searchable, but not a risk or action item anywhere, because the labels every list reads are set to no. Skip: `ci_email.process` records `not_indexed` / `operator_rule` with no paid call |
-| Logs, audit, jobs | Identifiers, counts and reason codes only | Content-free by rule |
+| Logs, jobs | Identifiers, counts and reason codes only | Content-free by rule |
+| Audit (`audit_events`) | Identifiers, counts and reason codes; since migration 0044 also the caller's address and what was asked (search words and other arguments) | The arguments are emptied after `AUDIT_REQUEST_DAYS` (default 90); readable by `ci_operator` for the console's Activity page |
 
 **Sizing:** company-wide email will reach hundreds of thousands to millions of chunks, at about 6 KB per 1536-dimension embedding. The HNSW index and `hnsw.iterative_scan = relaxed_order` (pgvector 0.8) are what keep permission-filtered queries returning full pages; the search app sets it per session, and an acceptance test lands with the search PR. Size the server from measured pilot volume.
 

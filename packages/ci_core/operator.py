@@ -431,6 +431,20 @@ def remove_mail_rule(conn: Connection, rule_id: str, actor: str) -> dict[str, in
     return apply_mail_rules(conn)
 
 
+def revoke_direct_grant(conn: Connection, grant_id: str, actor: str) -> None:
+    """End one person's direct reading grant (an ``access_grants`` row for a user,
+    made with ``ci grant add``). Grants to app roles are not ended here."""
+    row = conn.execute(
+        "UPDATE access_grants SET revoked_at = now() WHERE id::text = %s"
+        " AND principal_type = 'entra_user' AND revoked_at IS NULL"
+        " RETURNING corpus_id::text AS corpus, principal_id",
+        (grant_id,),
+    ).fetchone()
+    if row is None:
+        raise OperatorError("no such direct grant (it may already be removed)")
+    audit(conn, actor, "grant_revoke", "corpus", row["corpus"], {"principal": row["principal_id"]})
+
+
 def approve_all_enrolled(conn: Connection, dataset: Dataset, actor: str) -> int:
     """Approve every reachable (``enrolled``) mailbox not yet approved; exclusions still win."""
     column = {"test": "test_approved", "production": "production_approved"}[dataset]

@@ -645,6 +645,8 @@ def _consent_page(platform: str, sealed: str, csrf: str, cancel: str) -> HTMLRes
         f"<h1>Connect {name} to FS Communication Intelligence?</h1>"
         f"<p>{name} will be able to search Finishes company email that your account "
         "is allowed to read. You sign in with your Microsoft 365 account next.</p>"
+        "<p class=small>What you search for and which emails are returned to you are "
+        "recorded and can be reviewed by the system's administrators.</p>"
         f'<form method=post action="{CONSENT_PATH}">'
         f'<input type=hidden name=request value="{html.escape(sealed)}">'
         f'<input type=hidden name=csrf value="{html.escape(csrf)}">'

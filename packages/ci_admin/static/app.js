@@ -1247,6 +1247,29 @@ function readerLimitsCard(limits) {
   limits, null, emptyState("No Reader Limits", "Everyone sees what their role allows. Add a limit below.", "shield")));
 }
 
+// Reading access given in the database to one person (ci grant add), not by an Entra
+// role: it is in no Entra list, so it is shown here (Matthew, 2026-12-17).
+function directGrantsCard(grants) {
+  if (!grants.length) return null;
+  const remove = guard(async g => {
+    const ok = await ask({ title: "Remove Direct Access?", danger: true, confirm: "Remove",
+      text: `${g.address || g.principal_id} will no longer read mail through this grant. Anything that signs in as this account (for example AMP) stops returning mail unless the account also has a role above.` });
+    if (!ok) return;
+    await post("/api/direct-grants", { action: "remove", id: g.id }); toast("Direct access removed"); route();
+  });
+  return card({ title: "Direct Access", flush: true,
+    sub: "Accounts given reading access in the database instead of a role above. Each reads every enrolled mailbox from the AI tools, and does not appear in Microsoft Entra's list." },
+  table([
+    ["Account", g => h("div", {}, h("div", { style: "font-weight:500" }, g.address || "Not named yet (no activity since the log was added)"),
+      h("div", { class: "muted small mono" }, g.principal_id))],
+    ["Reads", () => "Every enrolled mailbox"],
+    ["Added By", g => g.granted_by], ["Since", g => h("span", { class: "nowrap" }, short(g.valid_from))],
+    ["", g => h("div", { class: "actions", style: "justify-content:flex-end" },
+      h("a", { class: "btn sm ghost", href: `/activity?person=${encodeURIComponent(g.principal_id)}` }, "Activity"),
+      h("button", { class: "btn sm", onclick: () => remove(g) }, "Remove"))],
+  ], grants));
+}
+
 function riskFieldsCard(risk, acc) {
   const saved = Object.fromEntries(risk.risk_fields.map(r => [r.reader_address, r]));
   const holders = acc ? acc.people.filter(p => p.roles.risks && p.upn).map(p => p.upn) : [];
@@ -1281,8 +1304,8 @@ function riskFieldsCard(risk, acc) {
 }
 
 async function peoplePage() {
-  const [limits, profiles, risk] = await Promise.all([api("/api/reader-limits").then(d => d.reader_limits), peoplePanel(),
-    api("/api/risk-fields")]);
+  const [limits, profiles, risk, direct] = await Promise.all([api("/api/reader-limits").then(d => d.reader_limits), peoplePanel(),
+    api("/api/risk-fields"), api("/api/direct-grants").then(d => d.direct_grants)]);
   let access, acc = null;
   if (!graphToken()) {
     access = card({ title: "Access", sub: "Who may use the console, AI search and email links." },
@@ -1297,7 +1320,115 @@ async function peoplePage() {
         h("button", { class: "btn", style: "margin-top:12px", onclick: () => signIn(false, "graph") }, icon("refresh"), "Connect Again"));
     }
   }
-  show(pageHead("People", "Access, reader limits and person checks in one place."), access, riskFieldsCard(risk, acc), readerLimitsCard(limits), profiles);
+  show(pageHead("People", "Access, reader limits and person checks in one place."), access, directGrantsCard(direct), riskFieldsCard(risk, acc), readerLimitsCard(limits), profiles);
+}
+
+// ---------- activity (/activity) -------------------------------------------------
+// Console admins only (Matthew, 2026-12-17): every time anyone searched, listed or opened
+// mail, from an AI tool, the console or a link. What was asked (search words and filters)
+// is kept for a limited time; who, when and what came back are kept.
+
+const ACTIVITY_TEXT = { search: "Searched", list_email: "Listed emails", list_email_processed: "Listed newly processed emails",
+  get_email: "Opened an email", get_thread: "Read a conversation", get_attachment: "Opened a file",
+  get_attachment_text: "Read a file's text", get_file_links: "Got email and file links", get_download_links: "Got download links",
+  file_link_download: "Downloaded through a link", list_files: "Listed files", file_folders: "Listed file folders",
+  knowledge_find: "Looked up knowledge", knowledge_profile: "Opened a knowledge entry", knowledge_graph: "Opened the knowledge map",
+  mcp_email_stats: "Counted emails", list_actionable: "Listed action items and risks", risk_overview: "Viewed the risk overview",
+  report_preview: "Previewed a report", report_export: "Exported a report" };
+const ACTIVITY_SOURCES = [["", "Anywhere"], ["mcp", "AI Tools"], ["console", "Console"], ["link", "Download Links"], ["unknown", "Not Recorded"]];
+const SOURCE_BADGE = { mcp: ["AI Tool", "info"], console: ["Console", ""], link: ["Download Link", "warn"] };
+const ASKED_WORDS = ["query", "q", "search"];
+const activityText = a => ACTIVITY_TEXT[a] || nice(a);
+const personText = e => e.address || `Unknown (${String(e.actor_id).slice(0, 8)}…)`;
+
+function askedCell(e) {
+  const r = e.request;
+  if (!r) return h("span", { class: "muted", title: "Recorded only since this page was added, and kept for a limited time." }, "Not recorded");
+  const args = r.args || {};
+  const words = ASKED_WORDS.map(k => args[k]).find(Boolean);
+  const rest = Object.entries(args).filter(([k]) => !ASKED_WORDS.includes(k));
+  return h("div", {},
+    words ? h("div", { style: "font-weight:500" }, `“${words}”`) : null,
+    h("div", { class: "muted small", style: "overflow-wrap:anywhere" }, h("span", { class: "mono" }, r.call || ""),
+      rest.length ? "  " + rest.map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`).join(" · ") : ""));
+}
+
+async function activityPage() {
+  const p = pageParams();
+  const query = offset => {
+    const q = new URLSearchParams({ limit: 50, offset });
+    for (const k of ["person", "source", "action", "from", "to", "q"]) if (p.get(k)) q.set(k, p.get(k));
+    return api("/api/activity?" + q);
+  };
+  const d = await query(0);
+  const head = pageHead("Activity", "Every time someone searched, listed or opened mail: from an AI tool, the console or a link. Console admins only.");
+  if (!d.ready) {
+    show(head, card({}, emptyState("Not Turned On Yet", "The database needs migration 0044 (make azure-migrate) before the activity log can be read here.", "shield")));
+    return;
+  }
+  const opt = (v, t, cur) => h("option", { value: v, selected: v === (cur || "") }, t);
+  const f = {
+    q: h("input", { placeholder: "Words someone searched for", value: p.get("q") || "" }),
+    person: h("select", {}, opt("", "Everyone", p.get("person")),
+      d.people.map(x => opt(x.actor_id, `${personText(x)} (${num(x.calls)})`, p.get("person")))),
+    source: h("select", {}, ACTIVITY_SOURCES.map(([v, t]) => opt(v, t, p.get("source")))),
+    action: h("select", {}, opt("", "Any action", p.get("action")), d.actions.map(a => opt(a, activityText(a), p.get("action")))),
+    from: h("input", { type: "date", value: p.get("from") || "", title: "From this day" }),
+    to: h("input", { type: "date", value: p.get("to") || "", title: "Through this day" }),
+  };
+  const go = () => {
+    const q = new URLSearchParams();
+    for (const [k, el] of Object.entries(f)) if (el.value.trim()) q.set(k, el.value.trim());
+    navigate("/activity?" + q);
+  };
+  const columns = [
+    ["When", e => h("span", { class: "nowrap" }, dateTime(e.occurred_at))],
+    ["Person", e => personText(e)],
+    ["From", e => { const s = SOURCE_BADGE[e.source]; return s ? badge(s[0], s[1]) : h("span", { class: "muted" }, "—"); }],
+    ["Action", e => activityText(e.action)],
+    ["Asked", askedCell],
+    ["Returned", e => e.found === "false" ? h("span", { class: "muted" }, "Not found")
+      : e.emails ? h("span", { class: "nowrap" }, `${num(e.emails)} email${e.emails === 1 ? "" : "s"}`)
+      : e.returned ? num(e.returned) : h("span", { class: "muted" }, "—")],
+  ];
+  // Clicking a row lists the emails that call returned, as far as you may read them.
+  const open = async (e, tr) => {
+    const next = tr.nextElementSibling;
+    if (next && next.classList.contains("detail-row")) { next.remove(); return; }
+    if (!e.emails) { toast("This entry returned no emails."); return; }
+    const cell = h("td", { colspan: columns.length }, h("span", { class: "muted small" }, "Loading…"));
+    tr.after(h("tr", { class: "detail-row" }, cell));
+    try {
+      const r = await api(`/api/activity/${e.id}`);
+      const hidden = r.returned - r.emails.length;
+      cell.replaceChildren(
+        ...r.emails.map(m => h("div", { style: "padding:3px 0" },
+          h("span", { class: "muted small nowrap" }, short(m.received_at) + "  "),
+          h("a", { href: `/read/${m.communication_id}`, target: "_blank", rel: "noopener" }, m.subject || "(no subject)"),
+          h("span", { class: "muted small" }, `  ${m.sender || ""} · ${m.mailbox || ""}`))),
+        hidden > 0 ? h("div", { class: "muted small", style: "padding-top:4px" },
+          `${num(hidden)} more not shown: other copies of the same email, emails no longer published, or mail your own access does not include${r.returned > r.listed ? " (only the first 100 are looked up)" : ""}.`) : null);
+    } catch (err) { if (!aborted(err)) cell.replaceChildren(h("span", { class: "status-failed" }, err.message)); }
+  };
+  const row = e => { const tr = tableRow(columns, e); tr.classList.add("click"); tr.addEventListener("click", ev => { if (!ev.target.closest("a")) open(e, tr); }); return tr; };
+  const el = table(columns, d.events, null, emptyState("Nothing Found", "No activity matches these filters.", "search"));
+  const body = el.querySelector("tbody");
+  if (body) body.replaceChildren(...d.events.map(row));
+  const kept = d.request_days > 0
+    ? `What was asked (search words and filters) is recorded from the day this page was added and deleted after ${d.request_days} days. Who, when and what came back are kept.`
+    : "What was asked is not being recorded (AUDIT_REQUEST_DAYS is 0). Who, when and what came back are kept.";
+  show(head,
+    card({}, h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); go(); } },
+      searchBox(f.q), f.person, f.source, f.action, f.from, f.to,
+      h("button", { class: "btn primary", type: "submit" }, "Filter"))),
+    card({ title: "Last 90 Days by Person", flush: true }, table([
+      ["Person", x => h("a", { href: `/activity?person=${encodeURIComponent(x.actor_id)}` }, personText(x))],
+      ["Calls", x => num(x.calls)], ["Searches", x => num(x.searches)], ["Emails Opened", x => num(x.opened)],
+      ["Last Active", x => h("span", { class: "nowrap" }, dateTime(x.last_at))]], d.people)),
+    card({ title: "Activity", sub: "Newest first. Click a row to see the emails it returned.", flush: true }, el,
+      body ? loadMore(d.events.length, d.has_more, async offset => { const n = await query(offset); return { rows: n.events, more: n.has_more }; },
+        rows => body.append(...rows.map(row))) : null),
+    note(kept + " A person shown as Unknown is named after their next sign-in. Agents that share one sign-in (AMP) appear as that account."));
 }
 
 async function unpublishedPage() {
@@ -3597,6 +3728,7 @@ const NAV_ALL = [
   ["review", "Label Review", "review", true],
   null,
   ["lab", "Lab", "lab", true], ["connections", "Connections", "plug"], ["people", "People", "users", true],
+  ["activity", "Activity", "shield", true],
 ];
 const ADMIN_PAGES = new Set(NAV_ALL.filter(n => n && n[3]).map(n => n[0]).concat("check"));
 // The pages this person may open, recomputed after sign-in (roles come from the token).
@@ -3606,7 +3738,7 @@ const NAV_GROUPS = ["Operations", "Mail", "Insights", "Tools"];
 const PAGES = { overview, schedule: schedulePage, costs: costsPage, mailboxes: mailboxesPage, messages: messagesPage, search: searchPage, files: filesPage,
   actionable: actionablePage, unpublished: unpublishedPage, lab: labPage, connections: connectionsPage,
   risks: risksPage, knowledge: knowledgePage, reports: reportsPage, review: reviewPage, check: reviewPage, read: readerPage,
-  people: peoplePage };
+  people: peoplePage, activity: activityPage };
 
 function drawNav() {
   NAV = visibleNav();
