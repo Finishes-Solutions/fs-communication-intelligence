@@ -77,6 +77,7 @@ from ci_core.operator import (
     reclassify_knowledge,
     remove_mail_rule,
     rename_knowledge,
+    revoke_direct_grant,
     set_knowledge_detail,
     set_mode,
     set_person,
@@ -98,7 +99,7 @@ from ci_processing.embedding import Embedder
 from ci_processing.knowledge import name_key
 from ci_processing.originals import OriginalStore
 from ci_processing.routing import PersonProfile
-from ci_retrieval import exports, file_links
+from ci_retrieval import activity, exports, file_links
 from ci_retrieval import files as file_queries
 from ci_retrieval import knowledge as kb
 from ci_retrieval import reports as report_queries
@@ -145,6 +146,7 @@ PAGES = (
     "search",
     "actionable",
     "unpublished",
+    "activity",
     "risks",
     "reports",
     "review",
@@ -451,8 +453,21 @@ def build_admin_app(
                     if not isinstance(parsed, dict):
                         return JSONResponse({"error": "body must be a JSON object"}, 400)
                     body = parsed
+
+            def call() -> Any:
+                # The audit rows this call writes say it came from the console and,
+                # while AUDIT_REQUEST_DAYS is above 0, what was asked: the path and
+                # the query string (search words, filters). Never the body.
+                asked = (
+                    activity.request_of(request.url.path, dict(request.query_params))
+                    if settings.audit_request_days > 0
+                    else None
+                )
+                with activity.recording("console", asked):
+                    return handler(request, principal, body)
+
             try:
-                data = await run_in_threadpool(handler, request, principal, body)
+                data = await run_in_threadpool(call)
             except HTTPException as exc:
                 return JSONResponse({"error": exc.detail}, exc.status_code)
             except (OperatorError, ValueError, RuntimeConfigError) as exc:
@@ -753,7 +768,11 @@ def build_admin_app(
         return _download_response(stored, meta["name"] or "attachment", media)
 
     async def download_link(request: Request) -> Response:
-        response: Response = await run_in_threadpool(_download, request.path_params["token"])
+        def call() -> Response:
+            with activity.recording("link"):  # the link itself is a secret: not recorded
+                return _download(request.path_params["token"])
+
+        response: Response = await run_in_threadpool(call)
         return response
 
     def attachment_preview(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
@@ -1158,6 +1177,63 @@ def build_admin_app(
                 conn.commit()
             return {"risk_fields": list_risk_fields(conn), "choices": list(RISK_FIELDS)}
 
+    def activity_log(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        """The activity log (console admins only): every retrieval call, by anyone,
+        from an AI platform, the console or a link, newest first. Who, when, the
+        action, how much came back and, for calls made since migration 0044, what
+        was asked. Reading the log is not itself a retrieval call."""
+        q = request.query_params
+        source = q.get("source") or None
+        if source not in (None, "unknown", *activity.SOURCES):
+            raise HTTPException(400, "source must be mcp, console, link or unknown")
+        first, last = _day(request, "from"), _day(request, "to")
+        offset = _int(request, "offset", 0, 0, 100_000)
+        with connector("ci_operator") as conn:
+            if not activity.readable(conn):
+                return {"ready": False, "events": [], "has_more": False}
+            data = activity.events(
+                conn,
+                person=q.get("person") or None,
+                action=q.get("action") or None,
+                source=source,
+                since=first,
+                until=last + timedelta(days=1) if last else None,
+                words=(q.get("q") or "").strip() or None,
+                limit=_int(request, "limit", 50, 1, 200),
+                offset=offset,
+            )
+            if offset == 0:
+                data["people"] = activity.people(conn)
+                data["actions"] = activity.actions(conn)
+        return data | {"ready": True, "request_days": settings.audit_request_days}
+
+    def activity_emails(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        """The emails one logged call returned, as far as the admin asking may read
+        them (their own grants and reader limits, through the usual retrieval)."""
+        try:
+            event_id = int(request.path_params["id"])
+        except ValueError as exc:
+            raise HTTPException(404, "no such entry") from exc
+        with connector("ci_operator") as conn:
+            ids = activity.event_email_ids(conn, event_id) if activity.readable(conn) else None
+        if ids is None:
+            raise HTTPException(404, "no such entry")
+        with connector("ci_search") as conn:
+            items = retrieval.list_by_ids(conn, principal, ids)
+        return {"returned": len(ids), "listed": min(len(ids), 100), "emails": items}
+
+    def direct_grants(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        """Reading access given to one person in the database (``ci grant add``)
+        instead of by an Entra app role: it reads every enrolled mailbox and is in
+        no Entra list, so the People page shows it here."""
+        with connector("ci_operator") as conn:
+            if request.method == "POST":
+                if body.get("action") != "remove":
+                    raise OperatorError("action must be remove")
+                revoke_direct_grant(conn, str(body.get("id") or ""), _actor(principal))
+                conn.commit()
+            return {"direct_grants": activity.direct_grants(conn)}
+
     def access_log(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
         """Records an app role change the People page just made in Entra (with the
         admin's own Graph token). Entra's audit log is the authoritative record;
@@ -1499,6 +1575,9 @@ def build_admin_app(
         Route("/api/reader-limits", endpoint(reader_limits), methods=["GET", "POST"]),
         Route("/api/risk-fields", endpoint(risk_fields), methods=["GET", "POST"]),
         Route("/api/mail-rules", endpoint(mail_rules), methods=["GET", "POST"]),
+        Route("/api/activity", endpoint(activity_log)),
+        Route("/api/activity/{id}", endpoint(activity_emails)),
+        Route("/api/direct-grants", endpoint(direct_grants), methods=["GET", "POST"]),
         Route("/api/access-log", endpoint(access_log), methods=["POST"]),
         Route("/api/calibration", endpoint(calibration_report)),
         Route("/api/lab/classify", endpoint(lab_classify), methods=["POST"]),

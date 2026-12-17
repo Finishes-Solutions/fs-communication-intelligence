@@ -175,6 +175,10 @@ def refresh_counts(*, changed: bool = False) -> None:
     try:
         with connect(role="ci_ingest") as conn:
             ops.refresh_counts(conn, changed=changed)
+            # The activity log keeps what was asked for a limited time (0044).
+            emptied = ops.purge_audit_requests(conn, load_settings().audit_request_days)
+            if emptied:
+                log.info("activity log: emptied the request of %d old row(s)", emptied)
     except Exception as exc:  # e.g. the connection: the run's result stands
         log.warning("counts not refreshed: %s", type(exc).__name__)
 

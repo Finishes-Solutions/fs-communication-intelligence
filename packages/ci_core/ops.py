@@ -524,6 +524,28 @@ def refresh_counts(conn: Connection, *, changed: bool = False) -> bool:
         return False
 
 
+def purge_audit_requests(conn: Connection, keep_days: int) -> int:
+    """Empty what was asked (search words and other arguments) on activity-log
+    rows older than ``keep_days`` (``ci.purge_audit_requests``, migration 0044).
+    Returns how many rows were emptied; 0 without the migration or on failure.
+    Like ``refresh_counts`` it never fails the run that calls it."""
+    try:
+        with conn.transaction():
+            ready = conn.execute(
+                "SELECT to_regprocedure('ci.purge_audit_requests(integer)') IS NOT NULL AS ready"
+            ).fetchone()
+            if not ready or not ready["ready"]:
+                return 0
+            conn.execute("SET LOCAL statement_timeout = '1min'")
+            done = conn.execute(
+                "SELECT purge_audit_requests(%s) AS emptied", (keep_days,)
+            ).fetchone()
+            return int(done["emptied"]) if done else 0
+    except psycopg.Error as exc:
+        log.warning("activity log not purged: %s", type(exc).__name__)
+        return 0
+
+
 def _stored_counts(conn: Connection) -> tuple[dict[str, list[dict[str, Any]]], str] | None:
     """The stored counts and when they were taken, or None to count live: without
     migration 0038, without the right to read the table, or before its first

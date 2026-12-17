@@ -36,6 +36,7 @@ from psycopg.errors import UndefinedFunction, UndefinedTable
 
 from ci_core.db import Connection
 from ci_processing.embedding import Embedder
+from ci_retrieval import activity
 from ci_retrieval.identity import READER_ALL, Principal
 
 log = logging.getLogger(__name__)
@@ -576,10 +577,29 @@ def _hybrid(conn: Connection, vec: str, params: dict[str, Any]) -> list[dict[str
 
 
 def _audit(conn: Connection, principal: Principal, action: str, details: dict[str, Any]) -> None:
+    """One row per retrieval call: who, the action, ids and counts. With migration
+    0044 also where the call came from and what was asked (``activity.current``,
+    set by the MCP server and the console), and the caller's sign-in address."""
+    if not activity.columns_ready(conn):
+        conn.execute(
+            "INSERT INTO audit_events (actor_type, actor_id, action, details)"
+            " VALUES ('user', %s, %s, %s)",
+            (principal.oid, action, json.dumps(details)),
+        )
+        return
+    call = activity.current.get()
     conn.execute(
-        "INSERT INTO audit_events (actor_type, actor_id, action, details)"
-        " VALUES ('user', %s, %s, %s)",
-        (principal.oid, action, json.dumps(details)),
+        "INSERT INTO audit_events"
+        " (actor_type, actor_id, action, details, source, actor_address, request)"
+        " VALUES ('user', %s, %s, %s, %s, %s, %s)",
+        (
+            principal.oid,
+            action,
+            json.dumps(details),
+            call.source if call else None,
+            principal.upn.lower() if principal.upn else None,
+            json.dumps(call.request) if call and call.request is not None else None,
+        ),
     )
 
 
@@ -1542,6 +1562,17 @@ def get_thread(
         "count": len(items),
         "truncated": len(items) >= limit,
     }
+
+
+def list_by_ids(conn: Connection, principal: Principal, ids: Sequence[str]) -> list[dict[str, Any]]:
+    """The emails with these ids that the caller may read (at most 100), newest
+    first: the console's activity log shows what a past call returned this way,
+    so its reader sees only mail their own access allows."""
+    wanted = [i for i in dict.fromkeys(ids) if _UUID.fullmatch(i)][:100]
+    items = _listing(conn, principal, NO_FILTERS, "", {}, len(wanted), ids=wanted) if wanted else []
+    _audit(conn, principal, "list_email", {"result_ids": [i["communication_id"] for i in items]})
+    conn.commit()
+    return items
 
 
 # How far a list can be paged (the console's "Load More"; MCP tools stop sooner).

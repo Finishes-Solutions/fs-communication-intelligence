@@ -158,3 +158,16 @@ def test_lines_logged_inside_a_tool_carry_the_requests_invocation() -> None:
     assert inside == "invocation-1" and outside is None
     assert probes == [(thread, None)]  # the same thread, and nothing left on it
     assert thread_2 == thread
+
+
+def test_activity_requests_keep_arguments_short() -> None:
+    from ci_retrieval import activity
+
+    asked = activity.request_of(
+        "search_email",
+        {"query": "x" * 2000, "limit": 5, "mailbox": None, "label": "", "ids": list(range(80))},
+    )
+    assert asked["call"] == "search_email"
+    assert set(asked["args"]) == {"query", "limit", "ids"}
+    assert len(asked["args"]["query"]) == activity.MAX_TEXT
+    assert len(asked["args"]["ids"]) == activity.MAX_ITEMS

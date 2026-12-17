@@ -92,7 +92,7 @@ A reranking pass (cross-encoder or LLM) is deliberately left out until the evalu
 - **Principals come only from the token:** `oid`, plus the `roles` claim. Define an app role on the search API app registration, for example `Communications.Reader.Executive`, and assign it to an Entra group in Enterprise Applications. App roles avoid the group-claim overage problem and need no Graph lookups.
 - `access_grants` maps app roles (or individual `oid`s) to corpora. Pilot: `Communications.Reader.Executive` → `fireflies-executive`.
 - Request parameters can only **narrow** results (dates, participants). A caller-supplied corpus, principal or role is ignored.
-- Every call writes `audit_events` (actor `oid`, action, result count, returned communication IDs). Logging query text is off by default (decision FF-D9); queries can themselves be sensitive.
+- Every call writes `audit_events` (actor `oid`, action, result count, returned communication IDs). Since migration 0044 (Matthew, 2026-12-17) the row also records where the call came from, the caller's sign-in address and what was asked (search words and other arguments), which reverses decision FF-D9 for the audit table; the arguments are deleted after `AUDIT_REQUEST_DAYS` (default 90) and are never written to logs. Console admins read it on the Activity page ([DEPLOY_AZURE.md](DEPLOY_AZURE.md), "Activity log").
 - The model never gets a database connection, index key or service credential. Agents always call the API as the signed-in user.
 
 ## 5. API Contract (REST)

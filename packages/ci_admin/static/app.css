@@ -853,3 +853,5 @@ dialog.palette::backdrop { background: rgba(0, 0, 0, 0.28); }
   .shell:not(.reader-only) .reader { max-height: none; }
   .shell:not(.reader-only) .msg-list { max-height: 520px; }
 }
+/* Activity: the emails a logged call returned, under its row. */
+tr.detail-row td { background: var(--bg-soft, rgba(127, 127, 127, .06)); padding: 10px 16px 12px 28px; }
