@@ -70,11 +70,34 @@ def test_every_sidebar_page_is_served_and_the_platform_logos_exist() -> None:
 
     app = (STATIC / "app.js").read_text()
     nav = app[app.index("const NAV_ALL = [") : app.index("];", app.index("const NAV_ALL = ["))]
-    keys = re.findall(r'\["([a-z]+)", "[^"]+", "[a-z]+"(?:, true)?\]', nav)
+    # Menu items now also point to source-specific views of /conversations.
+    # Check the actual paths, query strings and admin flags regardless of spacing.
+    entries = re.findall(
+        r'\["([a-z]+)(?:\?source=([a-z]+))?",\s*"[^"]+",\s*"[a-z]+"(?:,\s*(true))?\]',
+        nav,
+    )
+    keys = {key for key, _, _ in entries}
     assert "connections" in keys and len(keys) >= 10
-    assert set(keys) <= set(PAGES)
-    # Pages marked for console admins only (hidden from console viewers).
-    admin_only = set(re.findall(r'\["([a-z]+)", "[^"]+", "[a-z]+", true\]', nav))
+    assert keys <= set(PAGES)
+    assert {source for path, source, _ in entries if path == "conversations"} == {
+        "",
+        "email",
+        "teams",
+        "dialpad",
+        "fireflies",
+    }
+    groups = nav.split("null,")
+    intelligence = {"search", "files", "actionable", "risks", "knowledge", "reports", "review"}
+    assert set(re.findall(r'\["([a-z]+)"', groups[1])) == intelligence
+    assert '["search","Search"' in groups[1]
+    assert '["activity"' in groups[2]
+    assert set(re.findall(r'\["([a-z]+)"', groups[3])) == {
+        "pipeline",
+        "messages",
+        "mailboxes",
+        "unpublished",
+    }
+    admin_only = {key for key, _, admin in entries if admin}
     assert admin_only == {
         "schedule",
         "costs",

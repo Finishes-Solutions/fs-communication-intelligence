@@ -134,6 +134,7 @@ class ClassificationInput:
     # Emails a reviewer judged in Label Review, with the answers (ReviewedExample).
     # Context like ``learned``: not part of the hash.
     reviewed: tuple[ReviewedExample, ...] = ()
+    medium: str = "email"
 
     def sha256(self) -> str:
         canonical = json.dumps(
@@ -145,6 +146,7 @@ class ClassificationInput:
                 self.cc,
                 self.sent,
                 self.attachments,
+                *([self.medium] if self.medium != "email" else []),
             ],
             ensure_ascii=False,
         )

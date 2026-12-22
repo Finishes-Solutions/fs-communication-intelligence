@@ -51,6 +51,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ci_admin import billing, calibration, connections, costs, lab, models, reports
+from ci_conversations import schedule as polling
 from ci_core import ops
 from ci_core.db import Connection, pooled, required
 from ci_core.operator import (
@@ -122,9 +123,11 @@ VIEWER_ROLE = CONSOLE_VIEWER
 FILES_ROLE = "Communications.Files"
 # The app roles the People page grants, by their short names (scripts/azure/people.sh).
 ACCESS_ROLES = {
+    "scoped": "Communications.Reader.Scoped",
     "console": ADMIN_ROLE,
     "viewer": VIEWER_ROLE,
     "search": "Communications.Reader.All",
+    "own": "Communications.Reader.Own",
     "files": FILES_ROLE,
     # Project risks only, through the risk tools, without links (ci_retrieval.risk_access).
     "risks": READER_RISKS,
@@ -132,12 +135,14 @@ ACCESS_ROLES = {
 # The console's read-only pages: both console roles.
 CONSOLE = (ADMIN_ROLE, VIEWER_ROLE)
 # What the read-only email page calls: one email, its files and the label names.
-READER_PAGE = (ADMIN_ROLE, VIEWER_ROLE, FILES_ROLE)
+READER_PAGE = (ADMIN_ROLE, VIEWER_ROLE, FILES_ROLE, "Communications.Reader.Scoped")
 STATIC = Path(__file__).parent / "static"
 # Console pages are plain paths (/reports, /messages?q=...); each returns the same
 # single-page app, which reads the path. "check" is the old name of "review".
 PAGES = (
+    "conversations",
     "overview",
+    "pipeline",
     "costs",
     "schedule",
     "mailboxes",
@@ -484,6 +489,21 @@ def build_admin_app(
             data["schedule"] = ops.read_schedule(conn).public()
             data["runs"] = ops.recent_runs(conn, 10)
             data["mode"] = _mode(conn)
+            if ADMIN_ROLE in principal.roles:
+                data["conversation_coverage"] = conn.execute(
+                    "SELECT * FROM ops_conversation_coverage"
+                    " WHERE dataset=ci.active_dataset() ORDER BY provider,stream"
+                ).fetchall()
+                data["source_activity"] = conn.execute(
+                    "SELECT * FROM ops_source_activity ORDER BY provider,kind,hours_ago"
+                ).fetchall()
+                data["source_schedules"] = [
+                    {k: v for k, v in row.items() if k not in ("id", "revision")}
+                    for row in polling.schedules(conn)
+                ]
+                data["enabled_providers"] = (
+                    active_config(conn).enabled_providers if data["mode"]["mode"] else []
+                )
         with connector("ci_search") as conn:
             data["coverage"] = retrieval.coverage(conn)
         return data
@@ -524,6 +544,13 @@ def build_admin_app(
                 "next": ops.capture_decision(current, datetime.now(UTC)).reason,
                 "reviewed_emails": reviewed,  # available as classifier examples
             }
+
+    def source_schedules(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        with connector("ci_operator") as conn:
+            if request.method == "PUT":
+                polling.update(conn, _actor(principal), body)
+                conn.commit()
+            return {"sources": polling.schedules(conn), "intervals": polling.INTERVALS}
 
     def run_now(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
         hours = _float(body.get("hours"), "hours")
@@ -652,6 +679,149 @@ def build_admin_app(
             source=source,
         )
 
+    def conversation_search(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        from ci_retrieval import conversations
+
+        q = request.query_params
+        with connector("ci_search") as conn:
+            limit = _int(request, "limit", 20, 1, 25)
+            offset = _int(request, "offset", 0, 0, 100000)
+            if q.get("view") == "shared":
+                from ci_retrieval import shared
+
+                section = q.get("section", "")
+                if section == "review" and ADMIN_ROLE not in principal.roles:
+                    raise HTTPException(403, "this needs console admin access")
+                result = shared.collection(
+                    conn,
+                    principal,
+                    section,
+                    q.get("source", "all"),
+                    _int(request, "days", 30, 1, 366),
+                    q.get("q", ""),
+                    offset,
+                    limit,
+                )
+                if section == "review" and result["rows"]:
+                    with connector("ci_operator") as op:
+                        answers = op.execute(
+                            """SELECT communication_id::text AS id,subject,applies
+                            FROM label_feedback WHERE reviewer=%s AND subject_kind='label'
+                            AND communication_id=ANY(%s::uuid[])""",
+                            (_actor(principal), [r["communication_id"] for r in result["rows"]]),
+                        ).fetchall()
+                    for r in result["rows"]:
+                        r["answers"] = {
+                            a["subject"]: a["applies"]
+                            for a in answers
+                            if a["id"] == r["communication_id"]
+                        }
+                return result
+            if q.get("source") == "email":
+                return conversations.email_cards(
+                    conn, principal, embedder, q.get("q", ""), limit, offset
+                )
+            if any(q.get(k) and not retrieval._UUID.fullmatch(q[k]) for k in ("room", "id")):
+                raise HTTPException(400, "Invalid conversation")
+            if q.get("view") == "files" and q.get("id"):
+                return conversations.file_list(conn, principal, q["id"])
+            if q.get("view") in ("thread_files", "thread_search", "thread_analytics"):
+                if not q.get("id"):
+                    raise HTTPException(400, "Select a conversation")
+                if q["view"] == "thread_analytics":
+                    return conversations.thread_analytics(
+                        conn, principal, q["id"], q.get("zone", "UTC")
+                    )
+                if len(q.get("q", "")) > 300:
+                    raise HTTPException(400, "Use up to 300 characters")
+                return conversations.thread_matches(
+                    conn,
+                    principal,
+                    q["id"],
+                    files=q["view"] == "thread_files",
+                    query=q.get("q", ""),
+                    offset=offset,
+                    limit=limit,
+                )
+            if q.get("view") in ("transcript", "export", "thread", "meeting"):
+                if not q.get("id"):
+                    raise HTTPException(400, "Select a communication")
+                if q["view"] == "meeting":
+                    return conversations.meeting(conn, principal, q["id"])
+                if q["view"] == "thread":
+                    return conversations.timeline(
+                        conn, principal, q["id"], q.get("direction", "around")
+                    )
+                return conversations.transcript(
+                    conn, principal, q["id"], export=q["view"] == "export"
+                )
+            if q.get("kind") and (
+                q.get("source") != "dialpad" or q["kind"] not in {"call", "chat_message"}
+            ):
+                raise HTTPException(400, "Invalid Dialpad filter")
+            if q.get("source") == "risks":
+                return conversations.risks(conn, principal)
+            return conversations.find(
+                conn,
+                principal,
+                embedder,
+                q.get("q", ""),
+                q.get("source") or None,
+                limit,
+                q.get("id"),
+                offset,
+                room=q.get("room"),
+                files_only=q.get("files") == "1",
+                kind=q.get("kind") or None,
+            )
+
+    def summarize_call(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        from ci_conversations.recaps import summarize
+        from ci_email.process import record_usage
+        from ci_processing.usage import Meter
+        from ci_retrieval import conversations
+
+        ident = str(body.get("id", ""))
+        if not retrieval._UUID.fullmatch(ident):
+            raise HTTPException(400, "Select a Dialpad call")
+        with connector("ci_search") as conn:
+            rows = conversations.transcript(conn, principal, ident)["results"]
+        if not rows:
+            raise HTTPException(404, "Call unavailable")
+        row = rows[0]
+        if row["summary"] or row["generated_summary"]:
+            return {
+                "text": row["summary"] or row["generated_summary"],
+                "native": bool(row["summary"]),
+            }
+        from ci_cli import backends
+        from ci_processing.policy import screening_gate
+
+        meter = Meter()
+        text = summarize(settings, row["segments"], meter)
+        if not text or screening_gate(backends.screener(settings, meter).screen(text)):
+            raise HTTPException(422, "The generated summary could not be published.")
+        redactor = backends.redactor(settings, meter)
+        if redactor:
+            text = redactor.redact([text]).texts[0]
+        encoder = backends.embedder(settings, meter, interactive=True)
+        vector = encoder.embed([text])[0]
+        with connector("ci_operator") as conn:
+            record_usage(conn, meter.drain(), source="dialpad")
+            conn.execute(
+                """INSERT INTO call_summaries(version_id,summary,embedding,embedding_model)
+               VALUES(%s,%s,%s::vector,%s) ON CONFLICT DO NOTHING""",
+                (row["version"], text, str(vector), encoder.model),
+            )
+            conn.commit()
+        with connector("ci_search") as conn:
+            current = conversations.transcript(conn, principal, ident)["results"]
+            if not current or row["version"] != current[0]["version"]:
+                raise HTTPException(404, "Call changed or unavailable")
+            retrieval._audit(conn, principal, "summarize_call", {"result_ids": [ident]})
+            conn.commit()
+        return {"text": current[0]["generated_summary"], "native": False}
+
     def messages(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
         query = (request.query_params.get("q") or "").strip()
         filters = _filters(request)
@@ -732,16 +902,21 @@ def build_admin_app(
             if link is None or link.principal.risk_only:
                 log.info("download link refused")
                 return gone
+            from ci_retrieval import mcp_access
+
+            checked = mcp_access.resolve(
+                conn, link.principal, link.principal.mcp_tool or "legacy_link"
+            )
+            if not checked:
+                return gone
             if link.kind == "file":
                 if not re.fullmatch(r"[0-9a-f]{64}", link.item):
                     return gone
-                meta = retrieval.attachment_file(
-                    conn, link.principal, link.communication_id, link.item
-                )
+                meta = retrieval.attachment_file(conn, checked, link.communication_id, link.item)
                 email = None
             else:
                 meta = None
-                email = exports.email_document(conn, link.principal, link.communication_id)
+                email = exports.email_document(conn, checked, link.communication_id)
             retrieval._audit(
                 conn,
                 link.principal,
@@ -749,6 +924,11 @@ def build_admin_app(
                 {
                     "result_ids": [link.communication_id],
                     "kind": link.kind,
+                    "providers": [meta.get("provider", "email")]
+                    if meta
+                    else ["email"]
+                    if email
+                    else [],
                     "found": meta is not None or email is not None,
                 },
             )
@@ -964,7 +1144,14 @@ def build_admin_app(
         if request.method == "PUT":
             # Saving needs only the authorization check, not the email again.
             with connector("ci_search") as conn:
-                if not retrieval._authorized(
+                from ci_retrieval import shared
+
+                if request.query_params.get("source") in {"teams", "dialpad", "fireflies"}:
+                    if not shared.reviewable(conn, principal, communication_id):
+                        raise HTTPException(404, "No authorized classification")
+                    if not isinstance(body.get("labels"), dict):
+                        raise HTTPException(400, "Only label review is supported")
+                elif not retrieval._authorized(
                     conn, retrieval.authorize(conn, principal), communication_id
                 ):
                     raise HTTPException(404, "not found in mail you are authorized to see")
@@ -1129,6 +1316,15 @@ def build_admin_app(
                 conn.commit()
             return {"people": list_people(conn)}
 
+    def policies(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        from ci_admin import permissions
+
+        with connector("ci_operator") as conn:
+            if request.method == "POST":
+                permissions.save(conn, principal, body)
+                conn.commit()
+            return permissions.inventory(conn)
+
     def reader_limits(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
         with connector("ci_operator") as conn:
             if request.method == "POST":
@@ -1196,6 +1392,7 @@ def build_admin_app(
                 person=q.get("person") or None,
                 action=q.get("action") or None,
                 source=source,
+                provider=q.get("provider") or None,
                 since=first,
                 until=last + timedelta(days=1) if last else None,
                 words=(q.get("q") or "").strip() or None,
@@ -1219,8 +1416,16 @@ def build_admin_app(
         if ids is None:
             raise HTTPException(404, "no such entry")
         with connector("ci_search") as conn:
-            items = retrieval.list_by_ids(conn, principal, ids)
-        return {"returned": len(ids), "listed": min(len(ids), 100), "emails": items}
+            from ci_retrieval import conversations
+
+            other = conversations.activity_items(conn, principal, ids)
+            items = retrieval.list_by_ids(conn, principal, ids[:100])
+        return {
+            "returned": len(ids),
+            "listed": min(len(ids), 100),
+            "emails": items,
+            "conversations": other,
+        }
 
     def direct_grants(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
         """Reading access given to one person in the database (``ci grant add``)
@@ -1548,12 +1753,22 @@ def build_admin_app(
         Route("/api/connections", endpoint(connections_page, CONSOLE)),
         Route("/api/runs", endpoint(runs)),
         Route("/api/runs/capture", endpoint(run_now), methods=["POST"]),
+        Route("/api/source-schedules", endpoint(source_schedules), methods=["GET", "PUT"]),
         Route("/api/schedule", endpoint(schedule), methods=["GET", "PUT"]),
         Route("/api/mode", endpoint(mode), methods=["GET", "PUT"]),
         Route("/api/mailboxes", endpoint(mailboxes)),
         Route("/api/mailboxes/{action}", endpoint(mailbox_action), methods=["POST"]),
         Route("/api/unpublished", endpoint(unpublished)),
         Route("/api/requeue-failed", endpoint(requeue), methods=["POST"]),
+        Route(
+            "/api/conversations",
+            endpoint(conversation_search, (*CONSOLE, "Communications.Reader.Scoped")),
+        ),
+        Route(
+            "/api/conversations/summary",
+            endpoint(summarize_call, (*CONSOLE, "Communications.Reader.Scoped")),
+            methods=["POST"],
+        ),
         Route("/api/messages", endpoint(messages, CONSOLE)),
         Route("/api/messages/{id}", endpoint(message, READER_PAGE)),
         Route("/api/messages/{id}/files/{file_id}", endpoint(attachment, READER_PAGE)),
@@ -1571,6 +1786,7 @@ def build_admin_app(
         Route("/api/knowledge/{id}", endpoint(knowledge_entry_page, CONSOLE)),
         Route("/api/knowledge/{id}/{action}", endpoint(knowledge_action), methods=["POST"]),
         Route("/api/review/next", endpoint(review_next)),
+        Route("/api/reader-policies", endpoint(policies), methods=["GET", "POST"]),
         Route("/api/people", endpoint(people), methods=["GET", "PUT"]),
         Route("/api/reader-limits", endpoint(reader_limits), methods=["GET", "POST"]),
         Route("/api/risk-fields", endpoint(risk_fields), methods=["GET", "POST"]),

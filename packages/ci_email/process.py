@@ -785,6 +785,10 @@ def process_version(conn: Connection, job: dict[str, Any], backends: Backends) -
     _quiet_by_rule(conn, job["version_id"])
 
     pieces = _chunks(job, sender, body, attachments)
+    # Keep generated text separate so a hit cannot be mistaken for quoted mail.
+    if result and result.summary and pieces:
+        for i, summary in enumerate(chunk_text(result.summary)):
+            pieces.append(("provider_summary", "ai_summary", i, summary, summary))
     vectors = backends.embedder.embed([p[4] for p in pieces]) if pieces else []
     with conn.cursor() as cur:
         cur.executemany(

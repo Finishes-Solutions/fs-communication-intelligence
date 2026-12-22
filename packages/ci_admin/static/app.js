@@ -43,9 +43,129 @@ function h(tag, attrs, ...children) {
   return el;
 }
 
+// Keep form values, validation and change handlers on the select. Render its
+// choices in the page so long names wrap and menus stay inside the viewport.
+function installChoiceMenus() {
+  let current;
+  const isChoice = el => el instanceof HTMLSelectElement && !el.multiple && el.size<=1 && !el.disabled;
+  function close(refocus=false) {
+    if(!current)return;
+    const {field,panel,stop}=current;
+    current=null;
+    stop.abort();
+    panel.remove();
+    field.setAttribute("aria-expanded","false");
+    field.removeAttribute("aria-controls");
+    if(refocus && field.isConnected)field.focus({preventScroll:true});
+  }
+  function open(field,typed="") {
+    close();
+    const options=Array.from(field.options).filter(o=>!o.hidden && !o.disabled && !o.closest("optgroup[disabled]"));
+    if(!options.length)return;
+    const stop=new AbortController(), signal=stop.signal;
+    const label=field.getAttribute("aria-label")||field.labels?.[0]?.firstElementChild?.textContent||"Choices";
+    const list=h("div",{class:"ci-options",id:"ci-options",role:"listbox","aria-label":label,tabindex:-1});
+    const search=options.length>7?h("input",{type:"search",role:"combobox","aria-label":"Filter "+label,
+      "aria-controls":"ci-options","aria-expanded":"true",autocomplete:"off",placeholder:"Filter options…",value:typed}):null;
+    const panel=h("div",{class:"ci-menu"},search,list);
+    (field.closest("dialog[open]")||document.body).append(panel);
+    current={field,panel,stop};
+    field.setAttribute("aria-expanded","true");
+    field.setAttribute("aria-controls",list.id);
+    const focus=search||list;
+    let filtered=[], active=0, prefix="", lastKey=0;
+    function align(){
+      if(!field.isConnected || !field.getClientRects().length)return close();
+      const rect=field.getBoundingClientRect(), v=window.visualViewport;
+      const left=v?.offsetLeft||0, top=v?.offsetTop||0;
+      const width=v?.width||innerWidth,height=v?.height||innerHeight;
+      if(rect.bottom<top || rect.top>top+height)return close();
+      const w=Math.min(width-20, Math.max(rect.width,options.some(o=>o.label.length>32)?405:242));
+      const above=rect.top-top-16, below=height+top-rect.bottom-16;
+      const up=below<Math.min(300,options.length*40+18) && above>below;
+      panel.style.width=w+"px";
+      panel.style.maxHeight=Math.min(360,Math.max(96,up?above:below))+"px";
+      panel.style.left=Math.max(left+10,Math.min(rect.left,left+width-w-10))+"px";
+      panel.style.top=Math.max(top+8,Math.min(up?rect.top-panel.offsetHeight-5:rect.bottom+5,top+height-panel.offsetHeight-8))+"px";
+    }
+    function highlight(i){
+      list.children[active]?.classList.remove("highlight");
+      active=i;
+      const node=list.children[i];
+      if(!node || !filtered.length){focus.removeAttribute("aria-activedescendant");return;}
+      node.classList.add("highlight");
+      focus.setAttribute("aria-activedescendant",node.id);
+      node.scrollIntoView({block:"nearest"});
+    }
+    function commit(o){
+      if(!o || !field.contains(o)||o.disabled)return;
+      close(true);
+      if(field.selectedIndex===o.index)return;
+      field.selectedIndex=o.index;
+      field.dispatchEvent(new Event("input",{bubbles:true}));
+      field.dispatchEvent(new Event("change",{bubbles:true}));
+    }
+    function paint(){
+      const q=search?.value.trim().toLowerCase()||"";
+      filtered=options.filter(o=>(o.label+" "+o.title).toLowerCase().includes(q));
+      list.replaceChildren(...filtered.map((o,i)=>h("div",{role:"option",id:"ci-option-"+i,
+        "aria-selected":String(o.selected),title:o.title||null,onclick:()=>commit(o)},
+        h("span",{},o.label,o.dataset.detail?h("small",{},o.dataset.detail):null),o.selected?icon("check"):null)));
+      if(!filtered.length)list.append(h("div",{class:"ci-no-option",role:"status"},"No matching options"));
+      align();
+      highlight(Math.max(0,filtered.findIndex(o=>o.selected)));
+    }
+    if(search)search.oninput=paint;
+    panel.onkeydown=e=>{
+      const key=e.key;
+      if(key==="Tab"){close(true);return;}
+      if(key==="Escape")close(true);
+      else if(key==="Enter" || (!search&&key===" "))commit(filtered[active]);
+      else if(key==="ArrowDown" || key==="ArrowUp") highlight(Math.max(0,Math.min(filtered.length-1,active+(key==="ArrowDown"?1:-1))));
+      else if(!search && ["Home","End"].includes(key))highlight(key==="Home"?0:filtered.length-1);
+      else if(!search && key.length===1 && !e.metaKey && !e.ctrlKey) {
+        prefix=(Date.now()-lastKey<750?prefix:"")+key.toLowerCase();lastKey=Date.now();
+        const index=filtered.findIndex(o=>o.label.toLowerCase().startsWith(prefix));
+        if(index!==-1)highlight(index);
+      } else return;
+      e.preventDefault();e.stopPropagation();
+    };
+    window.addEventListener("resize",align,{signal});
+    window.visualViewport?.addEventListener("resize",align,{signal});
+    window.addEventListener("scroll",e=>{if(!panel.contains(e.target))align();},{capture:true,signal});
+    paint();
+    focus.focus({preventScroll:true});
+    if(typed&&!search)panel.onkeydown(new KeyboardEvent("keydown",{key:typed}));
+  }
+  document.addEventListener("pointerdown",e=>{
+    if(current && !current.panel.contains(e.target) && e.target!==current.field)close();
+    if(isChoice(e.target)&&e.button===0)e.preventDefault();
+  },true);
+  document.addEventListener("mousedown",e=>{if(isChoice(e.target)&&e.button===0)e.preventDefault();},true);
+  document.addEventListener("click",e=>{
+    if(!isChoice(e.target))return;
+    e.preventDefault();
+    if(current?.field===e.target)close(true);else open(e.target);
+  },true);
+  document.addEventListener("keydown",e=>{
+    if(!isChoice(e.target)||e.metaKey||e.ctrlKey)return;
+    const typing=e.key.length===1 && e.key!==" ";
+    if(typing || ["ArrowUp","ArrowDown","Enter"," ","F4"].includes(e.key)){
+      e.preventDefault();
+      open(e.target,typing?e.key:"");
+    }
+  },true);
+  document.addEventListener("focusin",e=>{if(current&&!current.panel.contains(e.target)&&e.target!==current.field)close();});
+  window.addEventListener("popstate",()=>close());
+}
+installChoiceMenus();
+
 // Icons: fixed stroke paths (24x24 grid), drawn with the SVG DOM, never parsed from strings.
 const ring = (cx, cy, r) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
 const ICONS = {
+  bubble: ["M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 4v-4a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2Z","M7 9h10M7 13h6"],
+  phone: ["M7 3H4a2 2 0 0 0-2 2c.5 8 9 16.5 17 17a2 2 0 0 0 2-2v-4l-5-2-2 2a16 16 0 0 1-6-6l2-2-2-5Z"],
+  video: ["M4 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z","M16 10l6-4v12l-6-4"],
   overview: ["M3 3h7v9H3z", "M14 3h7v5h-7z", "M14 12h7v9h-7z", "M3 16h7v5H3z"],
   clock: [ring(12, 12, 10), "M12 6v6l4 2"],
   inbox: ["M22 12h-6l-2 3h-4l-2-3H2", "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"],
@@ -89,6 +209,7 @@ const ICONS = {
   plug: ["M12 22v-5", "M9 8V2", "M15 8V2", "M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"],
   up: ["m18 15-6-6-6 6"],
   down: ["m6 9 6 6 6-6"],
+  right: ["M5 12h14","m12 5 7 7-7 7"],
 };
 function icon(name) {
   const ns = "http://www.w3.org/2000/svg";
@@ -210,21 +331,21 @@ function emptyState(title, text, iconName) {
 // columns: [heading, cell(row), optional class]
 function tableRow(columns, r, onClick) {
   return h("tr", onClick ? { class: "click", onclick: () => onClick(r) } : {},
-    columns.map(c => h("td", { class: c[2] || null }, c[1](r))));
+    columns.map(c => h("td", { class: c[2] || null, "data-column":typeof c[0]==="string"?c[0]:null }, c[1](r))));
 }
 function table(columns, rows, onClick, empty) {
-  if (!rows.length) return empty || emptyState("Nothing to Show", null);
+  if (!rows.length) return empty || emptyState("Nothing to show", null);
   return h("div", { class: "table-wrap" }, h("table", {},
     h("thead", {}, h("tr", {}, columns.map(c => h("th", { class: c[2] || null }, c[0])))),
     h("tbody", {}, rows.map(r => tableRow(columns, r, onClick)))));
 }
-// Long lists load a page at a time. Returns the "Load More" footer to put under a list that
+// Long lists load a page at a time. Returns the "Load more" footer to put under a list that
 // shows `shown` rows (null when there is nothing more): `load(offset)` resolves to
 // { rows, more } and `add(rows)` appends them to the list. `onCount(n)` hears the new total.
 function loadMore(shown, more, load, add, onCount) {
   if (!more) return null;
   const count = h("span", { class: "muted small" }, `${num(shown)} shown`);
-  const btn = h("button", { class: "btn sm", type: "button" }, "Load More");
+  const btn = h("button", { class: "btn sm", type: "button" }, "Load more");
   const foot = h("div", { class: "load-more" }, btn, count);
   btn.addEventListener("click", async () => {
     btn.disabled = true; btn.textContent = "Loading…";
@@ -235,7 +356,7 @@ function loadMore(shown, more, load, add, onCount) {
       if (onCount) onCount(shown);
       if (!next.more || !next.rows.length) { foot.remove(); return; }
     } catch (e) { if (e.message !== "signing in" && !aborted(e)) toast(e.message); }
-    btn.disabled = false; btn.textContent = "Load More";
+    btn.disabled = false; btn.textContent = "Load more";
   });
   return foot;
 }
@@ -268,7 +389,7 @@ function stat(label, iconName, value, sub) {
 }
 // Horizontal bar list for counts: rows of [name node, count, tone].
 function bars(rows, empty) {
-  if (!rows.length) return empty || emptyState("Nothing Yet", null, "layers");
+  if (!rows.length) return empty || emptyState("Nothing yet", null, "layers");
   const max = Math.max(1, ...rows.map(r => r[1]));
   return h("div", { class: "bars" }, rows.map(([name, n, tone]) => h("div", { class: "bar-row" },
     h("div", { class: "bar-name" }, name), h("div", { class: "bar-num" }, num(n)),
@@ -479,7 +600,126 @@ const post = (path, data, method = "POST") => api(path, { method, body: JSON.str
 
 // ---------- pages ------------------------------------------------------------
 
+const ago = iso => {
+  const min = Math.round((Date.now() - new Date(iso)) / 60000);
+  return min < 1 ? "just now" : min < 60 ? min + " min ago" : min < 1440 ? Math.round(min / 60) + " h ago" : short(iso);
+};
+// One source's state, in the same terms for all four. Only what the API returned is claimed:
+// console viewers get email operations and no connection details for the others.
+function sourceState(key, d) {
+  if (key === "email") {
+    const s = d.schedule, published = (d.versions || []).filter(v => v.processing_state === "published")
+      .reduce((n, v) => n + v.versions, 0);
+    const on = s.capture_enabled && s.processing_enabled;
+    return { state: on ? "Live" : s.capture_enabled ? "Processing off" : "Capture off", tone: on ? "good" : "warn",
+      searchable: published, latest: d.email_range?.latest_at, latestText: "Latest email",
+      every: s.capture_enabled ? every(s.capture_interval_min) : "Off",
+      coverage: num(d.mode.eligible_mailboxes) + " mailboxes" };
+  }
+  const rows = (d.conversation_coverage || []).filter(x => x.provider === key);
+  const plan = (d.source_schedules || []).find(x => x.provider === key);
+  if (!d.conversation_coverage) return { limited: true };
+  if (!rows.length) return { state: "Not connected", tone: "" };
+  const history = rows.find(x => x.stream === "history"), live = rows.find(x => x.stream === "live");
+  const gaps = Math.max(0, ...rows.map(x => x.gaps)); // history and live can miss the same account
+  const accounts = Math.max(0, ...rows.map(x => x.accounts_checked)), teams = Math.max(0, ...rows.map(x => x.teams_checked));
+  const [state, tone] = !rows[0].enabled || (plan && !plan.connected) ? ["Paused", "warn"]
+    : plan?.last_status === "failed" ? ["Last sync failed", "bad"]
+    : plan && !plan.scheduled ? ["Polling off", "warn"]
+    : live?.through_at ? ["Live", "good"] : ["Waiting for first sync", ""];
+  return { state, tone, gaps, importing: Boolean(history && !history.through_at),
+    searchable: (history?.searchable || 0) + (live?.searchable || 0), latest: live?.through_at, latestText: "Synced",
+    every: !plan ? "—" : plan.scheduled ? every(plan.interval_min) : "Off",
+    coverage: [accounts ? num(accounts) + " accounts" : "", teams ? num(teams) + " teams" : ""].filter(Boolean).join(", ") || "All connected" };
+}
+// 24 hourly bars, oldest first. Each source has its own scale, so its busiest hour is printed.
+function hourBars(key, rows) {
+  const hours = Array.from({ length: 24 }, (_, i) => rows.filter(r => r.hours_ago === 23 - i).reduce((n, r) => n + r.records, 0));
+  const top = Math.max(0, ...hours);
+  const at = i => new Date(Date.now() - (23 - i) * 3600000).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  const peak = h("span", {}, top ? "Busiest hour " + num(top) : "Nothing received");
+  const rest = peak.textContent;
+  return h("div", { class: "ov-activity" },
+    h("div", { class: "ov-bars", role: "img", "aria-label": sourceTitle(key) + ", records per hour over the last 24 hours. " + rest,
+      onmouseleave: () => { peak.textContent = rest; } },
+      hours.map((n, i) => h("span", { class: "ov-hour", onmouseenter: () => { peak.textContent = num(n) + " in the hour to " + at(i); } },
+        h("i", { style: `height:${n ? Math.max(6, n / top * 100) : 0}%` })))),
+    h("div", { class: "ov-axis" }, h("span", {}, "24 h ago"), peak, h("span", {}, "Now")));
+}
+function overviewAlerts(d, states) {
+  const s = d.schedule, out = [];
+  const add = (text, href, tone = "warn") => out.push({ text, href, tone });
+  const failed = (d.failures || []).reduce((n, f) => n + f.versions, 0);
+  if (failed) add(`${num(failed)} ${failed === 1 ? "email" : "emails"} failed processing`, "/pipeline", "bad");
+  const off = [s.prompt_shield_enabled === false ? "prompt-injection check" : "", s.masking_enabled === false ? "masking" : ""].filter(Boolean);
+  if (off.length) add("Testing mode: " + off.join(" and ") + " off", "/schedule");
+  for (const [key, x] of Object.entries(states)) {
+    if (x.tone === "warn" || x.tone === "bad") add(sourceTitle(key) + ": " + x.state.toLowerCase(), "/schedule", x.tone);
+    if (x.gaps) add(`${sourceTitle(key)}: ${num(x.gaps)} ${x.gaps === 1 ? "account or team" : "accounts or teams"} could not be read`, "/people");
+  }
+  return out;
+}
+
 async function overview() {
+  const DAYS = 7, KEYS = ["email", "teams", "dialpad", "fireflies"];
+  const mine = current;
+  const d = await api("/api/overview");
+  const states = Object.fromEntries(KEYS.map(k => [k, sourceState(k, d)]));
+  const received = key => (d.source_activity || []).filter(r => r.provider === key);
+  const alerts = overviewAlerts(d, states);
+  const cards = KEYS.map(key => {
+    const x = states[key], rows = received(key), n = rows.reduce((t, r) => t + r.records, 0);
+    return h("a", { class: "card ov-source", href: commLink(key) },
+      h("div", { class: "ov-top" }, commTag(key), x.state ? badge(x.state, x.tone, true) : null),
+      d.source_activity ? [h("div", {}, h("div", { class: "stat-value" }, num(n)), h("div", { class: "stat-sub" }, "received in the last 24 hours")), hourBars(key, rows)]
+        : h("div", { class: "stat-sub" }, "Browse the communications you can read"));
+  });
+  const tiles = [["Action items", "check", "actions", "actionable"], ["Project risks", "alert", "risks", "risks"], ["Files", "folder", "files", "files"]]
+    .map(([title, ic, field, page]) => {
+      const value = h("div", { class: "stat-value" }, "…"), sub = h("div", { class: "stat-sub" }, "Counting…");
+      return { field, value, sub, el: h("a", { class: "card stat ov-link", href: `/${page}?collection=all&period=${DAYS}` },
+        h("div", { class: "stat-label" }, icon(ic), title), value, sub) };
+    });
+  const admin = isAdmin();
+  const link = a => admin || a.href === "/pipeline" ? h("a", { href: a.href }, a.text) : h("span", {}, a.text);
+  show(
+    pageHead("Overview", "Email, Teams, Dialpad and Fireflies at a glance.",
+      h("button", { class: "btn", onclick: route }, icon("refresh"), "Refresh")),
+    alerts.length ? h("section", { class: "ov-alerts", "aria-label": "Needs attention" }, h("strong", {}, "Needs attention"),
+      h("ul", {}, alerts.map(a => h("li", {}, h("span", { class: "dot " + a.tone }), link(a))))) : null,
+    h("div", { class: "ov-sources" }, cards),
+    h("h2", { class: "ov-title" }, "Found in the last 7 days"),
+    h("div", { class: "grid" }, tiles.map(t => t.el)),
+    d.conversation_coverage ? card({ title: "Source health", sub: "How each source is connected and how much of it is searchable", flush: true, class: "spaced ci-collection",
+      actions: isAdmin() ? h("a", { class: "btn sm", href: "/schedule" }, "Schedules") : null },
+      table([
+        ["Source", k => commTag(k)],
+        ["Status", k => h("div", { class: "badges" }, badge(states[k].state, states[k].tone, true), states[k].importing ? badge("Importing history", "info") : null)],
+        ["Polling", k => states[k].every || "—"],
+        ["Coverage", k => states[k].coverage || "—"],
+        ["Last update", k => states[k].latest ? h("span", { class: "nowrap", title: dateTime(states[k].latest) }, states[k].latestText + " " + ago(states[k].latest)) : "—"],
+        ["Searchable", k => states[k].searchable == null ? "—" : num(states[k].searchable), "num"],
+      ], KEYS)) : null,
+    h("p", { class: "muted small ov-foot" }, "Counts of action items, risks and files cover the records you can read. Email runs, attachments and mailboxes are on ",
+      h("a", { href: "/pipeline" }, "Email processing"), "."),
+  );
+  // The AI counts read every source, so they arrive after the page.
+  try {
+    const { rows } = await api("/api/conversations?" + new URLSearchParams({ view: "shared", section: "reports", source: "all", days: DAYS, q: "", offset: 0, limit: 25 }));
+    if (mine !== current) return;
+    for (const t of tiles) {
+      const per = KEYS.map(k => [k, rows.filter(r => r.provider === k).reduce((n, r) => n + Number(r[t.field] || 0), 0)]);
+      t.value.textContent = num(per.reduce((n, x) => n + x[1], 0));
+      t.sub.textContent = per.filter(x => x[1]).map(([k, n]) => sourceTitle(k) + " " + num(n)).join(" · ") || "None in this period";
+    }
+  } catch (e) {
+    if (aborted(e) || e.message === "signing in" || mine !== current) return;
+    for (const t of tiles) { t.value.textContent = "—"; t.sub.textContent = "Could not be counted. Refresh to try again."; }
+  }
+}
+
+// Everything about one source, email: its stored versions, runs, attachments and mailboxes.
+async function pipelinePage() {
   const d = await api("/api/overview");
   const backlog = d.backlog || {};
   const published = (d.versions || []).filter(v => v.processing_state === "published")
@@ -495,55 +735,55 @@ async function overview() {
   const failed = (d.failures || []).reduce((n, f) => n + f.versions, 0);
   const range = d.email_range || {};
   show(
-    pageHead("Overview", "Capture, processing and publication at a glance.",
-      isAdmin() ? h("button", { class: "btn", onclick: requeue }, icon("requeue"), "Requeue Failed") : null,
+    pageHead("Email processing", "Capture, screening, classification and attachments for email.",
+      isAdmin() ? h("button", { class: "btn", onclick: requeue }, icon("requeue"), "Requeue failed") : null,
       h("button", { class: "btn", onclick: route }, icon("refresh"), "Refresh")),
     // Stored counts (migration 0038): say which numbers they are and how old.
     d.counts_as_of ? h("p", { class: "muted small", style: "margin:-14px 0 16px" },
       `Published messages, the failed count and the charts below are as of ${short(d.counts_as_of)}. They update after each capture or processing run; everything else on this page is live.`) : null,
     h("div", { class: "grid" },
       stat("Mode", "shield", d.mode.mode ? nice(d.mode.mode) : "Not set", `${num(d.mode.eligible_mailboxes)} mailboxes eligible`),
-      stat("Scheduled Capture", "clock", s.capture_enabled ? every(s.capture_interval_min) : "Off",
+      stat("Scheduled capture", "clock", s.capture_enabled ? every(s.capture_interval_min) : "Off",
         `Last started ${short(s.last_capture_started_at)}`),
-      stat("Published Messages", "mail", num(published), "Searchable by authorized readers"),
-      stat("Waiting to Process", "layers", num(backlog.fetched ?? 0),
+      stat("Published messages", "mail", num(published), "Searchable by authorized readers"),
+      stat("Waiting to process", "layers", num(backlog.fetched ?? 0),
         backlog.oldest_fetched_at ? `Oldest ${short(backlog.oldest_fetched_at)}` : "Nothing waiting"),
       stat("Processing", "zap", s.processing_enabled ? "On" : "Off", failed ? `${num(failed)} failed` : "No failures"),
-      stat("Latest Email", "mail", dateTime(range.latest_at), range.latest_at ? "Newest received date captured" : "No email captured yet"),
-      stat("Oldest Email", "mail", dateTime(range.oldest_at), range.oldest_at ? "Oldest received date captured" : "No email captured yet"),
+      stat("Latest email", "mail", dateTime(range.latest_at), range.latest_at ? "Newest received date captured" : "No email captured yet"),
+      stat("Oldest email", "mail", dateTime(range.oldest_at), range.oldest_at ? "Oldest received date captured" : "No email captured yet"),
     ),
     (s.prompt_shield_enabled === false || s.masking_enabled === false)
       ? note(`Testing mode: ${[s.prompt_shield_enabled === false ? "prompt-injection check" : "", s.masking_enabled === false ? "masking" : ""].filter(Boolean).join(" and ")} switched off in Schedule & Runs.`, "warn") : null,
-    card({ title: "Recent Runs", flush: true, actions: isAdmin() ? h("a", { class: "btn sm ghost", href: "/schedule" }, "View All") : null }, runsTable(d.runs)),
+    card({ title: "Recent runs", flush: true, actions: isAdmin() ? h("a", { class: "btn sm ghost", href: "/schedule" }, "View all") : null }, runsTable(d.runs)),
     h("div", { class: "cols" },
-      card({ title: "Message States", sub: "Every stored version, by processing state" },
+      card({ title: "Message states", sub: "Every stored version, by processing state" },
         bars((d.versions || []).map(r => [h("span", {}, nice(r.processing_state), r.reason ? h("span", { class: "muted" }, ` · ${nice(r.reason)}`) : null),
           r.versions, TONES.state[r.processing_state]]))),
       card({ title: "Labels", sub: "Messages the classifier marked yes" },
         bars((d.labels || []).map(r => [labelEl(r.label), r.messages]),
-          emptyState("No Labels Yet", "Labels appear once mail is classified.", "graph")),
+          emptyState("No labels yet", "Labels appear once mail is classified.", "graph")),
         (d.uncertain_labels || []).length ? h("div", { style: "margin-top:18px" },
-          h("div", { class: "section-title" }, "Uncertain (Review or Unresolved)"),
+          h("div", { class: "section-title" }, "Uncertain (review or unresolved)"),
           h("div", { class: "badges" }, d.uncertain_labels.map(r => h("span", { class: "badge warn" }, labelEl(r.label), ` · ${r.decision} · ${num(r.messages)}`)))) : null)),
     h("div", { class: "cols" },
       card({ title: "Attachments", sub: "Text extraction and stored originals" },
         bars((d.extraction || []).map(r => [nice(r.extraction_status), r.attachments,
           { extracted: "good", failed: "bad", skipped: "" }[r.extraction_status] ?? "info"])),
-        (d.originals || []).length ? h("div", { style: "margin-top:20px" }, h("div", { class: "section-title" }, "Original Files"),
+        (d.originals || []).length ? h("div", { style: "margin-top:20px" }, h("div", { class: "section-title" }, "Original files"),
           bars(d.originals.map(r => [nice(r.original), r.attachments]))) : null),
       card({ title: "Failures", sub: "Messages that failed processing, by error code" },
         bars((d.failures || []).map(r => [h("span", { class: "mono" }, r.error_code), r.versions, "bad"]),
-          emptyState("No Failures", "Every processed message succeeded.", "ok")))),
+          emptyState("No failures", "Every processed message succeeded.", "ok")))),
     card({ title: "Mailboxes", sub: "Scope state and dataset approvals", flush: true,
       actions: isAdmin() ? h("a", { class: "btn sm ghost", href: "/mailboxes" }, "Manage") : null },
       table([["State", r => stateBadge("scope", r.scope_state)],
-        ["Test Approved", r => r.test_approved ? badge("Yes", "good") : h("span", { class: "muted" }, "—")],
-        ["Production Approved", r => r.production_approved ? badge("Yes", "good") : h("span", { class: "muted" }, "—")],
+        ["Test approved", r => r.test_approved ? badge("Yes", "good") : h("span", { class: "muted" }, "—")],
+        ["Production approved", r => r.production_approved ? badge("Yes", "good") : h("span", { class: "muted" }, "—")],
         ["Mailboxes", r => num(r.mailboxes), "num"]], d.mailboxes || [])),
   );
 }
 
-// `load(offset)` (optional) makes the table load older runs on "Load More".
+// `load(offset)` (optional) makes the table load older runs on "Load more".
 function runsTable(runs, more, load, onCount) {
   return pagedTable([
     ["Started", r => h("span", { class: "nowrap" }, short(r.started_at))],
@@ -554,7 +794,7 @@ function runsTable(runs, more, load, onCount) {
     ["Duration", r => r.finished_at ? duration((new Date(r.finished_at) - new Date(r.started_at)) / 1000) : "Running", "num"],
     ["Counts", r => h("div", { class: "badges" }, countBadges(r.counts))],
   ], { rows: runs || [], more: Boolean(more && load) }, load,
-  emptyState("No Runs Yet", "Runs appear here once capture or processing starts.", "clock"), onCount);
+  emptyState("No runs yet", "Runs appear here once capture or processing starts.", "clock"), onCount);
 }
 
 function setting(title, desc, ...control) {
@@ -563,10 +803,54 @@ function setting(title, desc, ...control) {
   h("div", { class: "setting-control" }, control));
 }
 
+function sourceSchedules(data) {
+  if (!data?.sources?.length) return null;
+  return card({title:"Communication schedules",class:"spaced",
+    sub:"Set each source independently. Times use the selected time zone. Live Dialpad texts and recaps arrive by webhook. Backfills and text recovery run separately."},
+    h("div",{class:"ci-polls"},data.sources.map(row=>{
+      const title=sourceTitle(row.provider);
+      const active=h("input",{type:"checkbox",checked:row.scheduled,"aria-label":title+" scheduled polling"});
+      const interval=h("select",{"aria-label":title+" interval"},data.intervals.map(n=>
+        h("option",{value:n,selected:n===row.interval_min},n===1440?"Daily":n<60?"Every "+n+" min":n===60?"Hourly":"Every "+(n/60)+" hours")));
+      const zone=h("input",{value:row.time_zone,"aria-label":title+" time zone"});
+      const hour=(label,start,end,val)=>h("select",{"aria-label":title+" "+label},
+        Array.from({length:end-start+1},(_,i)=>h("option",{value:i+start,selected:i+start===val},
+          (i+start===24?"Midnight":String(i+start).padStart(2,"0")+":00"))));
+      const from=hour("start",0,23,row.start_hour),to=hour("end",1,24,row.end_hour);
+      const days=h("input",{type:"checkbox",checked:row.weekdays_only});
+      const submit=h("button",{class:"btn sm",type:"button"},"Save "+title);
+      const run=h("button",{class:"btn sm",type:"button",disabled:!row.connected||!!row.requested_at},icon("play"),"Run now");
+      const status=h("span",{class:"muted small","aria-live":"polite"},
+        !row.connected?"Disconnected":row.requested_at?"Queued":row.last_status==="running"?"Running":row.last_status==="failed"?"Last run failed":
+        row.through_at?"Last synced "+short(row.through_at):"Waiting for first poll");
+      submit.onclick=guard(async()=>{
+        submit.disabled=true;
+        try{
+          const result=await post("/api/source-schedules",{id:row.id,revision:row.revision,action:"save",scheduled:active.checked,
+            interval_min:Number(interval.value),start_hour:Number(from.value),end_hour:Number(to.value),time_zone:zone.value.trim(),weekdays_only:days.checked},"PUT");
+          row.revision=result.sources.find(s=>s.id===row.id).revision;
+          toast(title+" schedule saved");
+        } finally {submit.disabled=false;}
+      });
+      run.onclick=guard(async()=>{
+        run.disabled=true;
+        try{
+          await post("/api/source-schedules",{id:row.id,action:"run"},"PUT");
+          status.textContent="Queued for the next minute";
+          toast(title+" poll requested");
+        }catch(e){run.disabled=false;throw e;}
+      });
+      return h("section",{class:"ci-poll","aria-label":title+" schedule"},
+        h("div",{class:"ci-poll-name"},commTag(row.provider),status),
+        h("div",{class:"ci-poll-fields"},field("Frequency",interval),field("Start",from),field("End",to),field("Time zone",zone)),
+        h("div",{class:"ci-poll-actions"},h("label",{},active,"Scheduled"),h("label",{},days,"Weekdays only"),run,submit));
+    })));
+}
+
 async function schedulePage() {
   const RUNS_PAGE = 50;
   const moreRuns = async offset => { const d = await api(`/api/runs?limit=${RUNS_PAGE}&offset=${offset}`); return { rows: d.runs, more: d.has_more }; };
-  const [sch, runs] = await Promise.all([api("/api/schedule"), api(`/api/runs?limit=${RUNS_PAGE}`)]);
+  const [sch, runs, polling] = await Promise.all([api("/api/schedule"), api(`/api/runs?limit=${RUNS_PAGE}`), api("/api/source-schedules").catch(()=>null)]);
   const runsShown = h("span", {}, `${num((runs.runs || []).length)} most recent runs`);
   const s = sch.schedule;
   const f = {
@@ -599,37 +883,38 @@ async function schedulePage() {
     toast("Schedule saved."); route();
   });
   show(
-    pageHead("Schedule & Runs", "When capture and processing run, and what every run did.",
-      h("button", { class: "btn primary", onclick: save }, "Save Changes")),
-    card({ title: "Capture Schedule", flush: true,
+    pageHead("Schedule & runs", "When capture and processing run, and what every run did.",
+      h("button", { class: "btn primary", onclick: save }, "Save email settings")),
+    polling ? sourceSchedules(polling) : note("Source schedules unavailable. Refresh to retry.", "warn"),
+    card({ title: "Email capture schedule", class:"spaced", flush: true,
       foot: h("div", { style: "display:flex;gap:8px;align-items:center" }, h("span", { class: "dot " + (s.capture_enabled ? "good" : "muted") }),
         `Right now: ${sch.next}`) },
       h("div", { class: "settings" },
-        setting("Scheduled Capture", "Pull new mail automatically on the interval below.", switchEl(f.capture_enabled)),
-        setting("How Often", "The ingestion app checks every 5 minutes.", f.capture_interval_min),
-        setting("Look Back (Hours)", "Must cover the interval. Overlapping windows are safe because duplicates are skipped.", f.capture_window_hours),
-        setting("Active Hours", "Capture only runs between these hours (0–24).", f.active_start_hour, h("span", { class: "muted" }, "to"), f.active_end_hour),
-        setting("Time Zone", "IANA name, for example America/Chicago.", f.time_zone),
-        setting("Weekdays Only", "Skip Saturday and Sunday.", switchEl(f.weekdays_only)),
+        setting("Scheduled capture", "Pull new mail automatically on the interval below.", switchEl(f.capture_enabled)),
+        setting("How often", "The ingestion app checks every 5 minutes.", f.capture_interval_min),
+        setting("Look back (hours)", "Must cover the interval. Overlapping windows are safe because duplicates are skipped.", f.capture_window_hours),
+        setting("Active hours", "Capture only runs between these hours (0–24).", f.active_start_hour, h("span", { class: "muted" }, "to"), f.active_end_hour),
+        setting("Time zone", "IANA name, for example America/Chicago.", f.time_zone),
+        setting("Weekdays only", "Skip Saturday and Sunday.", switchEl(f.weekdays_only)),
         setting("Processing", "Screen, classify, embed and publish captured mail.", switchEl(f.processing_enabled)))),
     note("The Azure app settings CAPTURE_ENABLED and PROCESSING_ENABLED are a hard off switch above this schedule."),
-    card({ title: "Run a Capture Now", sub: "Pulls mail from every eligible mailbox for the window you choose. Duplicates are skipped.", class: "spaced",
-      actions: [field("Look Back (Hours)", nowHours),
+    card({ title: "Run a capture now", sub: "Pulls mail from every eligible mailbox for the window you choose. Duplicates are skipped.", class: "spaced",
+      actions: [field("Look back (hours)", nowHours),
         h("button", { class: "btn primary", style: "align-self:flex-end", onclick: guard(async () => {
           await post("/api/runs/capture", { hours: Number(nowHours.value) });
-          toast("Capture requested; it starts within about 5 minutes."); route(); }) }, icon("play"), "Run Capture Now")] },
+          toast("Capture requested; it starts within about 5 minutes."); route(); }) }, icon("play"), "Run capture now")] },
       s.run_requested_at ? note(`A capture was requested at ${when(s.run_requested_at)} and has not started yet.`, "warn") : null),
-    card({ title: "Paid Safety Checks", sub: "Billed per 1,000 characters. Turn off only while testing; changes apply from the next processing run.", flush: true, class: "spaced" },
+    card({ title: "Paid safety checks", sub: "Billed per 1,000 characters. Turn off only while testing; changes apply from the next processing run.", flush: true, class: "spaced" },
       h("div", { class: "settings" },
-        setting("Prompt-Injection Check", "Azure Prompt Shields. Off: email text reaches the classifier and AI agents without this check.", switchEl(f.prompt_shield_enabled)),
-        setting("Mask Sensitive Numbers and Credentials", "Azure AI Language. Off: nothing is masked, and mail the classifier marks as holding ID, bank or card numbers or credentials is restricted (hidden) instead.", switchEl(f.masking_enabled)))),
-    card({ title: "Learning from Label Review", flush: true, class: "spaced",
+        setting("Prompt-injection check", "Azure Prompt Shields. Off: email text reaches the classifier and AI agents without this check.", switchEl(f.prompt_shield_enabled)),
+        setting("Mask sensitive numbers and credentials", "Azure AI Language. Off: nothing is masked, and mail the classifier marks as holding ID, bank or card numbers or credentials is restricted (hidden) instead.", switchEl(f.masking_enabled)))),
+    card({ title: "Learning from label review", flush: true, class: "spaced",
       sub: `The AI sees some of your reviewed emails, with your answers, as examples when it classifies new mail. ${num(sch.reviewed_emails || 0)} reviewed so far.` },
       h("div", { class: "settings" },
-        setting("Examples per Email", "Corrections come first (where you disagreed with the AI), from the same sender's domain when there are any. Each example adds roughly 150 to 250 input tokens per email; Off stops it. Applies from the next processing run; mail already classified keeps its labels.", f.review_examples))),
+        setting("Examples per email", "Corrections come first (where you disagreed with the AI), from the same sender's domain when there are any. Each example adds roughly 150 to 250 input tokens per email; Off stops it. Applies from the next processing run; mail already classified keeps its labels.", f.review_examples))),
     (s.prompt_shield_enabled === false || s.masking_enabled === false)
       ? note("A safety check is off. Mail processed now is recorded; run ci process --rescreen --limit 0 to redo it with the checks on.", "warn") : null,
-    card({ title: "Run History", sub: runsShown, flush: true, class: "spaced",
+    card({ title: "Run history", sub: runsShown, flush: true, class: "spaced",
       // The same export as Reports → Run History: up to 500 latest runs, counts and codes only.
       actions: h("button", { class: "btn sm", onclick: guard(() => exportReport({ dataset: "runs" }, "csv")) }, icon("download"), "Export CSV") },
     runsTable(runs.runs, runs.has_more, moreRuns, n => { runsShown.textContent = `${num(n)} most recent runs`; })),
@@ -648,19 +933,19 @@ function mailRulesCard(rules) {
     toast(data.action === "add" ? `Rule added: ${num(r.applied.muted_emails)} stored emails changed` : `Rule removed: ${num(r.applied.restored_emails)} emails restored`);
     route();
   });
-  return card({ title: "Mail Rules", flush: true,
+  return card({ title: "Mail rules", flush: true,
     sub: "For recurring emails that read like risks or requests but are not useful as such. A rule matches the subject (and one sender, if given); replies and forwards never match, so a person's answer is kept. Removing a rule brings the AI's original answers back.",
     foot: h("form", { class: "toolbar", onsubmit: e => { e.preventDefault();
         act({ action: "add", subject: subject.value, sender: sender.value, effect: effect.value }); } },
-      field("Subject Contains", subject), field("From", sender), field("What Happens", effect),
-      h("button", { class: "btn primary", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Add Rule")) },
-  table([["Subject Contains", r => h("span", { class: "mono" }, r.subject_contains)],
+      field("Subject contains", subject), field("From", sender), field("What happens", effect),
+      h("button", { class: "btn primary", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Add rule")) },
+  table([["Subject contains", r => h("span", { class: "mono" }, r.subject_contains)],
     ["From", r => r.sender_address || h("span", { class: "muted" }, "Any sender")],
-    ["What Happens", r => badge(r.effect === "quiet" ? "Searchable, not a risk or action" : "Not processed", r.effect === "quiet" ? "info" : "warn")],
-    ["Stored Emails", r => num(r.matching_emails)], ["Added By", r => r.created_by],
+    ["What happens", r => badge(r.effect === "quiet" ? "Searchable, not a risk or action" : "Not processed", r.effect === "quiet" ? "info" : "warn")],
+    ["Stored emails", r => num(r.matching_emails)], ["Added by", r => r.created_by],
     ["", r => h("div", { class: "actions", style: "justify-content:flex-end" },
       h("button", { class: "btn sm", onclick: () => act({ action: "remove", id: r.id }) }, "Remove"))]],
-  rules, null, emptyState("No Mail Rules", "Add a rule below.", "ban")));
+  rules, null, emptyState("No mail rules", "Add a rule below.", "ban")));
 }
 
 async function mailboxesPage() {
@@ -672,9 +957,9 @@ async function mailboxesPage() {
   const count = h("span", { class: "muted small" });
   const act = guard(async (action, data, msg) => { await post(`/api/mailboxes/${action}`, data); toast(msg); route(); });
   const exclude = guard(async address => {
-    const reason = await ask({ title: `Exclude ${address}?`, danger: true, confirm: "Exclude Mailbox",
+    const reason = await ask({ title: `Exclude ${address}?`, danger: true, confirm: "Exclude mailbox",
       text: "Its mail stops being captured and searched. Mail already stored is not deleted.",
-      input: { label: "Reason Code", hint: "(a-z, 0-9, _)", value: "personal_mailbox" } });
+      input: { label: "Reason code", hint: "(a-z, 0-9, _)", value: "personal_mailbox" } });
     if (reason) act("exclude", { address, reason }, `${address} excluded`);
   });
   function draw() {
@@ -695,16 +980,16 @@ async function mailboxesPage() {
           ? h("button", { class: "btn sm", onclick: () => act("unapprove", { address: r.address }, `Approval removed for ${r.address}`) }, "Unapprove")
           : h("button", { class: "btn sm", onclick: () => act("include", { address: r.address }, `${r.address} approved`) }, "Approve"),
         r.excluded
-          ? h("button", { class: "btn sm", onclick: () => act("unexclude", { address: r.address }, `${r.address} no longer excluded`) }, "Remove Exclusion")
+          ? h("button", { class: "btn sm", onclick: () => act("unexclude", { address: r.address }, `${r.address} no longer excluded`) }, "Remove exclusion")
           : h("button", { class: "btn sm danger", onclick: () => exclude(r.address) }, "Exclude"))],
-    ], rows.slice(0, 500), null, emptyState("No Matching Mailboxes", "Try a different address or state.", "inbox")));
+    ], rows.slice(0, 500), null, emptyState("No matching mailboxes", "Try a different address or state.", "inbox")));
   }
   q.addEventListener("input", draw); state.addEventListener("change", draw);
   const modeSel = h("select", {}, ["test", "paused", "production"].map(x => h("option", { value: x, selected: x === m.mode }, nice(x))));
   const setMode = guard(async () => {
     const body = { mode: modeSel.value };
     if (modeSel.value === "production") {
-      const typed = await ask({ title: "Switch to Production?", danger: true, confirm: "Switch Mode",
+      const typed = await ask({ title: "Switch to production?", danger: true, confirm: "Switch mode",
         text: "Capture and search move to the production dataset.",
         input: { label: "Type production to confirm", placeholder: "production" } });
       if (typed !== "production") return;
@@ -715,25 +1000,25 @@ async function mailboxesPage() {
   const pattern = h("input", { placeholder: "name@example.com or @example.com", style: "width:300px" });
   const preason = h("input", { placeholder: "reason_code", value: "privacy" });
   show(
-    pageHead("Mailboxes & Scope", "Which mailboxes are captured. Exclusions always win over approvals.",
-      h("button", { class: "btn", onclick: () => act("include-all", {}, "All reachable mailboxes approved for test") }, icon("ok"), "Approve All Enrolled (Test)")),
+    pageHead("Mailboxes & scope", "Which mailboxes are captured. Exclusions always win over approvals.",
+      h("button", { class: "btn", onclick: () => act("include-all", {}, "All reachable mailboxes approved for test") }, icon("ok"), "Approve all enrolled (test)")),
     h("div", { class: "grid" },
-      stat("Dataset Mode", "shield", m.mode ? nice(m.mode) : "Not set", "Applies to capture and search"),
-      stat("Eligible for Capture", "inbox", num(m.eligible_mailboxes), "Enrolled, approved and not excluded"),
-      stat("Known Mailboxes", "users", num(d.mailboxes.length), `${num(d.mailboxes.filter(x => x.excluded).length)} excluded`)),
-    card({ title: "Dataset Mode", sub: "Test and production keep separate data. Switching to production needs a typed confirmation.",
-      actions: [modeSel, h("button", { class: "btn primary", onclick: setMode }, "Set Mode")] }),
+      stat("Dataset mode", "shield", m.mode ? nice(m.mode) : "Not set", "Applies to capture and search"),
+      stat("Eligible for capture", "inbox", num(m.eligible_mailboxes), "Enrolled, approved and not excluded"),
+      stat("Known mailboxes", "users", num(d.mailboxes.length), `${num(d.mailboxes.filter(x => x.excluded).length)} excluded`)),
+    card({ title: "Dataset mode", sub: "Test and production keep separate data. Switching to production needs a typed confirmation.",
+      actions: [modeSel, h("button", { class: "btn primary", onclick: setMode }, "Set mode")] }),
     card({ title: "Mailboxes", sub: "Excluding a mailbox stops capture and hides it from search; it does not delete what was already stored.",
       flush: true, actions: [count, searchBox(q), state] }, holder),
-    card({ title: "Excluded People and Domains", sub: "Hidden in every mailbox, including other people's copies.", flush: true,
+    card({ title: "Excluded people and domains", sub: "Hidden in every mailbox, including other people's copies.", flush: true,
       foot: h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); act("exclude-participant", { pattern: pattern.value, reason: preason.value }, "Excluded"); } },
-        field("Person or Domain", pattern), field("Reason", preason),
-        h("button", { class: "btn primary", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Add Exclusion")) },
+        field("Person or domain", pattern), field("Reason", preason),
+        h("button", { class: "btn primary", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Add exclusion")) },
       table([["Pattern", r => h("span", { class: "mono" }, r.exclusion_kind === "participant_domain" ? "@" + r.pattern : r.pattern)],
-        ["Reason", r => badge(nice(r.reason_code))], ["Added By", r => r.created_by],
+        ["Reason", r => badge(nice(r.reason_code))], ["Added by", r => r.created_by],
         ["", r => h("div", { class: "actions", style: "justify-content:flex-end" }, h("button", { class: "btn sm", onclick: () => act("unexclude-participant",
           { pattern: r.exclusion_kind === "participant_domain" ? "@" + r.pattern : r.pattern }, "Exclusion removed") }, "Remove"))]],
-      d.participant_exclusions, null, emptyState("No Exclusions", "Add a person or @domain below.", "ban"))),
+      d.participant_exclusions, null, emptyState("No exclusions", "Add a person or @domain below.", "ban"))),
     mailRulesCard(rules),
     note("Reader limits (keeping some mail from one person) are on the People page."),
   );
@@ -790,13 +1075,13 @@ async function messagesPage() {
   const results = h("div", { class: "card" }, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Loading…"));
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
     h("div", {}, h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("mail")),
-      h("div", { class: "empty-title" }, "Select a Message"), h("div", { class: "small" }, "Its summary, labels, files and body appear here.")))));
+      h("div", { class: "empty-title" }, "Select a message"), h("div", { class: "small" }, "Its summary, labels, files and body appear here.")))));
   function go() {
     const q = new URLSearchParams();
     for (const [k, el] of Object.entries(f)) if (el.value.trim()) q.set(k, el.value.trim());
     navigate("/messages?" + q);
   }
-  show(pageHead("Messages", "Published mail you are authorized to read. Summaries and labels are AI proposals."),
+  show(pageHead("Email archive", "Published mail you are authorized to read. Summaries and labels are AI proposals."),
     card({},
       h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); go(); } },
         searchBox(f.q), f.mailbox, f.sender, f.property, f.entity, f.label, f.since_days,
@@ -805,7 +1090,7 @@ async function messagesPage() {
     note("Restricted, held and bulk mail never appears here; see Not Published for counts."));
   const q = new URLSearchParams();
   for (const k of Object.keys(f)) { const v = p.get(k) ?? (k === "since_days" ? "7" : ""); if (v) q.set(k, v); }
-  // The list loads 50 at a time ("Load More"); a search shows its best matches only.
+  // The list loads 50 at a time ("Load more"); a search shows its best matches only.
   const page = async offset => {
     const d = await api(`/api/messages?${q}${p.get("q") ? "" : `&limit=50&offset=${offset}`}`);
     return { rows: d.results, more: Boolean(d.has_more) };
@@ -815,8 +1100,8 @@ async function messagesPage() {
   const list = h("div", { class: "msg-list" }, first.rows.map(row));
   const shown = h("span", { class: "muted small" }, `${num(first.rows.length)} shown`);
   results.replaceChildren(...[
-    h("div", { class: "card-head" }, h("h2", {}, p.get("q") ? "Best Matches" : "Messages"), shown),
-    first.rows.length ? list : emptyState("No Messages Found", "Try a wider time range or fewer filters.", "search"),
+    h("div", { class: "card-head" }, h("h2", {}, p.get("q") ? "Best matches" : "Messages"), shown),
+    first.rows.length ? list : emptyState("No messages found", "Try a wider time range or fewer filters.", "search"),
     loadMore(first.rows.length, first.more, page, rows => list.append(...rows.map(row)),
       n => { shown.textContent = `${num(n)} shown`; })].filter(Boolean));
 }
@@ -827,8 +1112,8 @@ async function messagesPage() {
 // A file sent with several emails is listed once; folders come from the emails it came
 // with, so a file sent about two projects is in both. Signature images are left out.
 
-const FILE_VIEWS = [["newest", "Newest"], ["project", "Projects"], ["company", "Companies"], ["entity", "Legal Entities"],
-  ["sender", "Senders"], ["mailbox", "Mailboxes"], ["type", "File Types"], ["month", "Months"]];
+const FILE_VIEWS = [["newest", "Newest"], ["project", "Projects"], ["company", "Companies"], ["entity", "Legal entities"],
+  ["sender", "Senders"], ["mailbox", "Mailboxes"], ["type", "File types"], ["month", "Months"]];
 // The folder for files whose emails name nothing of that kind.
 const FILE_NO_KEY = { project: "No project named", entity: "No legal entity named", company: "Unknown company",
   sender: "Unknown sender", type: "No file type", mailbox: "Unknown mailbox", month: "Unknown month" };
@@ -870,7 +1155,7 @@ async function filesPage() {
   const views = h("div", { class: "seg files-views" }, FILE_VIEWS.map(([v, t]) =>
     h("button", { type: "button", class: v === view ? "on" : "", onclick: () => go(v, null) }, t)));
   const out = h("div", {}, card({}, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Loading…")));
-  show(pageHead("Files", "Attachments from the mail you may read. Folders come from the emails: their sender, mailbox, date, and the projects and legal entities the AI found named in them."),
+  show(pageHead("Email file browser", "Attachments from the mail you may read. Folders come from the emails: their sender, mailbox, date, and the projects and legal entities the AI found named in them."),
     card({},
       h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); go(view, group, p.get("label")); } },
         searchBox(f.q), f.match, f.since_days, h("button", { class: "btn primary", type: "submit" }, "Search")),
@@ -889,12 +1174,12 @@ async function filesPage() {
           h("span", { class: "folder-icon" }, icon("folder")),
           h("span", { class: "folder-name", title: label }, label),
           h("span", { class: "folder-meta" }, `${num(x.files)} file${x.files === 1 ? "" : "s"} · ${short(x.last_at)}`));
-      })) : emptyState("No Files Found", "Try a longer period or other search words.", "folder")));
+      })) : emptyState("No files found", "Try a longer period or other search words.", "folder")));
     return;
   }
 
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
-    h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("folder")), h("div", { class: "empty-title" }, "Select a File"),
+    h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("folder")), h("div", { class: "empty-title" }, "Select a file"),
       h("div", { class: "small" }, "Its preview opens here, with the email it came with."))));
   const extra = group !== null ? { group_by: view, group } : {};
   const page = async offset => {
@@ -927,10 +1212,10 @@ async function filesPage() {
     ? h("div", { class: "card-head" }, h("div", { class: "crumbs" },
         h("button", { type: "button", class: "linkish", onclick: () => go(view, null) }, `All ${viewName}`),
         h("span", { class: "muted" }, " › "), h("h2", {}, p.get("label") || group || FILE_NO_KEY[view])), shown)
-    : h("div", { class: "card-head" }, h("h2", {}, p.get("q") ? "Matching Files" : "Newest Files"), shown);
+    : h("div", { class: "card-head" }, h("h2", {}, p.get("q") ? "Matching files" : "Newest files"), shown);
   out.replaceChildren(h("div", { class: "inbox", style: "margin-top:0" },
     h("div", { class: "card" }, ...[head,
-      first.rows.length ? list : emptyState("No Files Found", "Try a longer period or other search words.", "folder"),
+      first.rows.length ? list : emptyState("No files found", "Try a longer period or other search words.", "folder"),
       loadMore(first.rows.length, first.more, page, rows => list.append(...rows.map(row)), n => { shown.textContent = `${num(n)} shown`; })]
       .filter(Boolean)),
     detail));
@@ -949,7 +1234,9 @@ async function showMessage(id, holder, opts = {}) {
 
 function messageView(id, m, opts = {}) {
   const body = (m.text || []).find(t => t.source === "body");
-  const sender = m.sender || "Unknown sender";
+  const from = (m.participants || []).find(p=>p.role==="from");
+  const sender = from?.display_name || m.sender || "Unknown sender";
+  const recipients = role => (m.participants || []).filter(p=>p.role===role).map(p=>p.display_name || p.email_normalized).filter(Boolean);
   const hasLabels = (m.labels || []).length || (m.uncertain_labels || []).length || m.review_flag;
   return h("div", {},
     h("div", { class: "reader-head" },
@@ -957,18 +1244,24 @@ function messageView(id, m, opts = {}) {
       h("div", { class: "reader-meta" },
         h("span", { class: "avatar" }, initials(sender)),
         h("div", { style: "min-width:200px;flex:1" }, h("div", { class: "who-name" }, sender),
-          h("div", { class: "muted small" }, `To ${m.mailbox} · ${when(m.received_at)}`)),
+          h("div", { class: "muted small" }, commDate(m.received_at,true)),
+          h("div", { class: "muted small" }, "Mailbox · ",m.mailbox)),
         h("div", { class: "actions" }, safeLink(m.web_link, "Open in Outlook"),
-          opts.readOnly || !isAdmin() ? null : h("button", { class: "btn sm", onclick: () => { navigate(`/review?id=${encodeURIComponent(id)}`); } }, icon("review"), "Review Labels"),
-          opts.readOnly || !isAdmin() ? null : h("button", { class: "btn sm", onclick: () => { navigate(`/lab?id=${encodeURIComponent(id)}`); } }, icon("lab"), "Re-Run in Lab")))),
+          opts.readOnly || !isAdmin() ? null : h("button", { class: "btn sm", onclick: () => { navigate(`/review?id=${encodeURIComponent(id)}`); } }, icon("review"), "Review labels"),
+          opts.readOnly || !isAdmin() ? null : h("button", { class: "btn sm", onclick: () => { navigate(`/lab?id=${encodeURIComponent(id)}`); } }, icon("lab"), "Re-run in Lab"))),
+      h("dl",{class:"ci-meta"},
+        from?.display_name && m.sender ? commMeta("From",m.sender) : null,
+        commMeta("To",recipients("to").join(", ") || "Unavailable"),
+        recipients("cc").length ? commMeta("Cc",recipients("cc").join(", ")) : null)),
     aiBlock(m) ? h("div", { class: "reader-section" }, aiBlock(m)) : null,
-    nameChips(m) ? h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Properties and Entities"), nameChips(m)) : null,
+    nameChips(m) ? h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Properties and entities"), nameChips(m)) : null,
     hasLabels ? h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Labels"),
       h("div", { class: "badges" }, m.review_flag ? badge("Review", "warn", true) : null,
         labelBadges(m.labels), labelBadges(m.uncertain_labels, "warn"))) : null,
-    h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "People"),
+    (m.participants || []).length ? h("details",{class:"reader-section"},
+      h("summary",{class:"section-title"},"All participants"),
       h("div", { class: "people" }, (m.participants || []).map(p => h("span", { class: "person" },
-        h("span", { class: "role" }, nice(p.role)), h("span", {}, p.email_normalized))))),
+        h("span", { class: "role" }, nice(p.role)), h("span", {}, p.email_normalized || p.display_name))))) : null,
     h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Files"), filesBlock(id, m, opts.openFile)),
     h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Message"),
       h("pre", { class: "text" }, body ? body.text : "(no body text)")),
@@ -977,11 +1270,11 @@ function messageView(id, m, opts = {}) {
 }
 
 function aiBlock(m) {
-  const rows = [["Summary", m.summary_ai], ["Action", m.action_ai], ["Action For", (m.action_for_ai || []).join(", ")],
-    ["Due", m.due_ai], ["Project Risk", m.risk_ai], ["Properties", (m.properties_ai || []).join(" · ")],
+  const rows = [["Summary", m.summary_ai], ["Action", m.action_ai], ["Action for", (m.action_for_ai || []).join(", ")],
+    ["Due", m.due_ai], ["Project risk", m.risk_ai], ["Properties", (m.properties_ai || []).join(" · ")],
     ["Entities", (m.entities_ai || []).join(" · ")]].filter(([, v]) => v);
   if (!rows.length) return null;
-  return h("div", { class: "ai" }, h("div", { class: "ai-head" }, icon("graph"), "AI Proposal"),
+  return h("div", { class: "ai" }, h("div", { class: "ai-head" }, icon("graph"), "AI proposal"),
     h("dl", { class: "kv" }, rows.flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])));
 }
 
@@ -993,20 +1286,21 @@ async function actionablePage() {
   const status = h("select", {}, [["open", "Open and in progress"], ["resolved", "Resolved"], ["all", "All"]]
     .map(([v, t]) => h("option", { value: v, selected: v === (p.get("status") || "open") }, t)));
   const out = h("div", {}, h("div", { class: "card" }, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Loading…")));
-  show(pageHead("Action Items & Project Risks", "The same list Chuck's agents get from list_actionable. AI proposals, not approvals.",
-    isAdmin() ? h("a", { class: "btn", href: `/review?${new URLSearchParams({ source: "actionable", person: person.value })}` }, icon("review"), "Review These One by One") : null),
+  show(pageHead("Email actions by person", "Review requests and project risks from email by recipient and resolution status.",
+    h("a",{class:"btn",href:"/actionable"},icon("inbox"),"All action items"),
+    isAdmin() ? h("a", { class: "btn", href: `/review?${new URLSearchParams({ source: "actionable", person: person.value })}` }, icon("review"), "Review these one by one") : null),
   card({},
     h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); navigate(`/actionable?${new URLSearchParams({ person: person.value, hours: hours.value, status: status.value })}`); } },
       h("div", { class: "search", style: "flex:1 1 320px" }, icon("users"), person), hours, status,
       h("button", { class: "btn primary", type: "submit" }, "Show")),
     h("div", { class: "muted small", style: "margin-top:8px" }, "A profile key or the person's addresses, comma-separated. Leave empty for everyone. Resolved means a later reply in the thread shows the request was dealt with (an AI reading of the replies).")),
   out);
-  // 50 of each list at first; "Show More" asks for up to 200 (the most the lists hold).
+  // 50 of each list at first; "Show more" asks for up to 200 (the most the lists hold).
   const limit = p.get("limit") === "200" ? 200 : 50;
   const d = await api("/api/actionable?" + new URLSearchParams({ person: person.value, hours: hours.value, status: status.value, limit }));
   const full = limit < 200 && [d.actions, d.possible || [], d.risks].some(l => l.length >= limit);
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
-    h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("check")), h("div", { class: "empty-title" }, "Select an Item"),
+    h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("check")), h("div", { class: "empty-title" }, "Select an item"),
       h("div", { class: "small" }, "The full message opens here."))));
   const checkBadge = r => r.person_check_ai ? badge(`Person check${r.person_check_ai.probability != null ? " " + Number(r.person_check_ai.probability).toFixed(2) : ""}${r.person_check_ai.reason ? " · " + nice(r.person_check_ai.reason) : ""}`, "info") : null;
   const statusBadge = r => {
@@ -1030,7 +1324,7 @@ async function actionablePage() {
       el.classList.add("on"); showMessage(r.communication_id, detail);
     });
     return el;
-  })) : emptyState(kind === "risk" ? "No Project Risks" : "No Action Items", "Nothing in this window.", kind === "risk" ? "shield" : "ok");
+  })) : emptyState(kind === "risk" ? "No project risks" : "No action items", "Nothing in this window.", kind === "risk" ? "shield" : "ok");
   const who = d.person_check ? d.person_check.name : d.person || "Everyone";
   const how = d.person_check
     ? `The person check is on for ${d.person_check.name}: only emails it judged to be theirs are listed. "Possible" are the ones it was unsure about.`
@@ -1040,11 +1334,11 @@ async function actionablePage() {
     how ? note(how, d.person_check ? null : "warn") : null,
     h("div", { class: "inbox", style: "margin-top:20px" },
       h("div", {},
-        card({ title: `Action Items for ${who}`, actions: badge(num(d.actions.length), "good"), flush: true }, list(d.actions, "action")),
+        card({ title: `Action items for ${who}`, actions: badge(num(d.actions.length), "good"), flush: true }, list(d.actions, "action")),
         (d.possible || []).length ? card({ title: "Possible", sub: "The person check was unsure.", actions: badge(num(d.possible.length), "warn"), flush: true }, list(d.possible, "possible")) : null,
-        card({ title: "Project Risks", actions: badge(num(d.risks.length), "warn"), flush: true }, list(d.risks, "risk")),
+        card({ title: "Project risks", actions: badge(num(d.risks.length), "warn"), flush: true }, list(d.risks, "risk")),
         full ? h("div", { class: "load-more" },
-          h("button", { class: "btn sm", type: "button", onclick: () => { navigate(`/actionable?${new URLSearchParams({ person: person.value, hours: hours.value, status: status.value, limit: 200 })}`); } }, "Show More"),
+          h("button", { class: "btn sm", type: "button", onclick: () => { navigate(`/actionable?${new URLSearchParams({ person: person.value, hours: hours.value, status: status.value, limit: 200 })}`); } }, "Show more"),
           h("span", { class: "muted small" }, `Showing the newest ${limit} of each list`)) : null),
       detail),
     h("div", { class: "muted small", style: "margin-top:16px" }, "Person check profiles are on the ",
@@ -1068,17 +1362,17 @@ async function peoplePanel() {
       role: f.role.value, not_to_confuse: f.not_to_confuse.value, enabled: f.enabled.checked }, "PUT");
     toast("Saved. New and reprocessed emails use it; run ci process --remask --limit 0 to apply it to existing mail."); route();
   });
-  return card({ title: "People With a Person Check", class: "spaced",
+  return card({ title: "People with a person check", class: "spaced",
     sub: "Each person gets a separate AI check of whether an email is really their action item. Describe who they are not (for example Chuck Jr.), so similar names aren't mixed up." },
   table([["On", p => p.enabled ? badge("On", "good", true) : badge("Off")], ["Key", p => h("span", { class: "mono" }, p.key)],
     ["Name", p => p.display_name], ["Addresses", p => p.addresses.join(", ")],
-    ["Not to Confuse With", p => h("span", { class: "muted small" }, p.not_to_confuse || "—")],
+    ["Not to confuse with", p => h("span", { class: "muted small" }, p.not_to_confuse || "—")],
     ["", p => h("button", { class: "btn sm", onclick: () => fill(p) }, "Edit")]], d.people, null,
-  emptyState("No Profiles Yet", "Add one below to turn on the person check.", "users")),
-  h("div", { class: "form-grid", style: "margin-top:20px" }, field("Key", f.key), field("Name as People Write It", f.display_name)),
+  emptyState("No profiles yet", "Add one below to turn on the person check.", "users")),
+  h("div", { class: "form-grid", style: "margin-top:20px" }, field("Key", f.key), field("Name as people write it", f.display_name)),
   h("div", { style: "display:flex;flex-direction:column;gap:14px;margin-top:14px" },
-    field("Email Addresses", f.addresses, "(comma-separated)"), field("Role", f.role), field("Not to Be Confused With", f.not_to_confuse),
-    h("div", { class: "toolbar" }, switchEl(f.enabled, "Person check on"), h("button", { class: "btn primary", onclick: save }, "Save Person"))));
+    field("Email addresses", f.addresses, "(comma-separated)"), field("Role", f.role), field("Not to be confused with", f.not_to_confuse),
+    h("div", { class: "toolbar" }, switchEl(f.enabled, "Person check on"), h("button", { class: "btn primary", onclick: save }, "Save person"))));
 }
 
 // ---------- people & permissions (/people) ---------------------------------------
@@ -1088,11 +1382,13 @@ async function peoplePanel() {
 // Entra refuses anything that admin could not do in the Entra portal.
 
 const ACCESS = [
-  ["console", "Communications.Admin", "Console Admin", "The whole admin console: run timing, scope, mail rules, people, costs, Label Review and the Lab, plus everything Console Viewer sees."],
-  ["viewer", "Communications.Viewer", "Console Viewer", "The console's read pages only: mail, search, action items, risks, knowledge, reports and the overview. Changes nothing."],
-  ["search", "Communications.Reader.All", "AI Search", "Searching every enrolled mailbox from Claude, ChatGPT and Copilot, minus their reader limits."],
-  ["files", "Communications.Files", "Email & File Links", "Opening email and file links without the console. Which emails open follows their AI Search access."],
-  ["risks", "Communications.Reader.Risks", "Risks Only", "Project risks from every mailbox through the AI tools, with only the details chosen under Risks Only Details: no email links, no email text, no other tools. Give it instead of AI Search, not with it."],
+  ["scoped", "Communications.Reader.Scoped", "App entry", "Open Communication Intelligence with only the source rules saved below."],
+  ["console", "Communications.Admin", "Console admin", "The whole admin console: run timing, scope, mail rules, people, costs, Label Review and the Lab, plus everything Console Viewer sees."],
+  ["viewer", "Communications.Viewer", "Console viewer", "Opens the read-only console and shared intelligence pages. Source rules control which records appear."],
+  ["search", "Communications.Reader.All", "AI search", "Searching every enrolled mailbox from Claude, ChatGPT and Copilot, minus their reader limits."],
+  ["own","Communications.Reader.Own","Own mailbox","Read mail addressed to the signed-in mailbox within the configured policy."],
+  ["files", "Communications.Files", "File links", "Opening email and file links without the console. Which emails open follows their AI Search access."],
+  ["risks", "Communications.Reader.Risks", "Risks only", "Project risk fields allowed under Limits & risk fields. Broader reading roles take precedence."],
 ];
 // What a Risks Only person may be shown of each risk email (migration 0029).
 const RISK_FIELD_NAMES = {
@@ -1160,18 +1456,18 @@ async function changeAccess(acc, person, key, grant) {
     if (!acc.roleIds[key]) throw new Error(`The ${title} role does not exist yet. Create it once with: bash scripts/azure/people.sh add ${person.upn || "someone@finishessolutions.com"} ${key}`);
     const broader = key === "risks" && (person.roles.search || person.roles.console || person.roles.viewer)
       ? " They already have AI Search or Console, which is broader and wins: remove those for Risks Only to limit them." : "";
-    const ok = await ask({ title: `Give ${person.name || person.upn} ${title}?`, confirm: "Grant Access", danger: key !== "files",
-      text: `${what} ${key === "files" ? "" : key === "risks" ? "Everyone who sees their AI answers sees these details." : "This lets them read other people's mail."}${broader}` });
+    const ok = await ask({ title: `Give ${person.name || person.upn} ${title}?`, confirm: "Grant access", danger: !["own","scoped","files"].includes(key),
+      text: `${what} ${["own","files","scoped"].includes(key) ? "" : key === "risks" ? "Everyone who sees their AI answers sees these details." : "This lets them read other people's mail."}${broader}` });
     if (!ok) return false;
     await graph(`servicePrincipals/${acc.sp}/appRoleAssignedTo`, { method: "POST",
       body: JSON.stringify({ principalId: person.id, resourceId: acc.sp, appRoleId: acc.roleIds[key] }) });
   } else {
     const self = person.upn && person.upn === me && key === "console";
     const ok = self
-      ? (await ask({ title: "Remove Your Own Console Access?", danger: true, confirm: "Remove",
+      ? (await ask({ title: "Remove your own console access?", danger: true, confirm: "Remove",
           text: "You will be locked out of this console until someone gives it back.",
           input: { label: "Type remove to confirm", placeholder: "remove" } })) === "remove"
-      : await ask({ title: `Remove ${title} from ${person.name || person.upn}?`, danger: true, confirm: "Remove Access",
+      : await ask({ title: `Remove ${title} from ${person.name || person.upn}?`, danger: true, confirm: "Remove access",
           text: "It takes effect at their next sign-in (up to an hour for an open session)." });
     if (!ok) return false;
     await graph(`servicePrincipals/${acc.sp}/appRoleAssignedTo/${person.roles[key]}`, { method: "DELETE" });
@@ -1180,13 +1476,13 @@ async function changeAccess(acc, person, key, grant) {
   return true;
 }
 
-function accessCard(acc, limits) {
+function accessCard(acc, limits, preset="") {
   const limitCount = upn => limits.filter(l => l.reader_address === upn).length;
   const act = guard(async (person, key, grant) => {
     if (await changeAccess(acc, person, key, grant)) { toast(grant ? "Access granted" : "Access removed"); route(); }
   });
   const email = h("input", { placeholder: "someone@finishessolutions.com", style: "width:280px" });
-  const pick = Object.fromEntries(ACCESS.map(([k]) => [k, h("input", { type: "checkbox", checked: k === "search" || k === "files" })]));
+  const pick = Object.fromEntries(ACCESS.map(([k]) => [k, h("input", { type: "checkbox", checked: k === "scoped" })]));
   const add = guard(async () => {
     const upn = email.value.trim().toLowerCase();
     if (!upn.includes("@")) throw new Error("Enter their sign-in email address.");
@@ -1199,21 +1495,22 @@ function accessCard(acc, limits) {
     toast(changed ? `${changed} access ${changed === 1 ? "role" : "roles"} granted` : "Nothing to change");
     if (changed) route();
   });
-  const cell = (p, key) => p.roles[key]
+  const cell = (p, key) => !acc.roleIds[key] ? "Unavailable" : p.roles[key]
     ? h("div", { class: "actions" }, badge("Yes", "good", true),
         h("button", { class: "btn sm ghost", onclick: () => act(p, key, false) }, "Remove"))
     : h("button", { class: "btn sm", onclick: () => act(p, key, true) }, icon("plus"), "Grant");
-  return card({ title: "Access", flush: true,
-    sub: "Who may use this system. Every role here can read other people's mail; keep the list short. Changes are made in Microsoft Entra as you and take effect at the person's next sign-in.",
+  if(preset==="add")setTimeout(()=>email.focus(),0);
+  return card({ title: preset==="add"?"Add person":"App roles", flush: true,
+    sub: "Who may use this system. Use App entry and choose content below for limited readers. Changes are made in Microsoft Entra as you and take effect at the person's next sign-in.",
     foot: h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); add(); } },
       field("Person", email),
-      ...ACCESS.map(([k, , t]) => h("label", { class: "check", style: "align-self:flex-end;display:flex;gap:6px;align-items:center" }, pick[k], t)),
-      h("button", { class: "btn primary", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Grant Access")) },
+      ...ACCESS.filter(([k])=>acc.roleIds[k]).map(([k, , t]) => h("label", { class: "check", style: "align-self:flex-end;display:flex;gap:6px;align-items:center" }, pick[k], t)),
+      h("button", { class: "btn primary", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Grant access")) },
   table([
     ["Person", p => h("div", {}, h("div", { class: "strong", style: "font-weight:500" }, p.name || "—"),
       h("div", { class: "muted small" }, p.upn || (p.type === "User" ? "" : p.type)))],
-    ...ACCESS.map(([k, , t, what]) => [h("span", { title: what }, t), p => cell(p, k)]),
-    ["Reader Limits", p => {
+    ...ACCESS.filter(([k])=>acc.roleIds[k]).map(([k, , t, what]) => [h("span", { title: what }, t), p => cell(p, k)]),
+    ["Reader limits", p => {
       const n = p.upn ? limitCount(p.upn) : 0;
       if (!n) return h("span", { class: "muted" }, "—");
       return h("div", { class: "badges" }, badge(`${n} limit${n === 1 ? "" : "s"}`, "info"),
@@ -1222,9 +1519,10 @@ function accessCard(acc, limits) {
     ["", p => h("div", { class: "badges" },
       p.roles.risks && (p.roles.search || p.roles.console || p.roles.viewer)
         ? badge("Risks Only has no effect: a broader role wins", "warn") : null,
-      (p.roles.console || p.roles.viewer) && !p.roles.search
-        ? badge("Sees no mail in the console without AI Search", "warn") : null)],
-  ], acc.people, null, emptyState("Nobody Has Access", "Grant access below.", "users")));
+      (p.roles.console || p.roles.viewer) && !p.roles.search && !p.roles.scoped
+        ? badge("Assign App entry and email rules to grant mailbox access", "warn") : null)],
+  ], preset?acc.people.filter(p=>p.id===preset):acc.people, null,
+      preset==="add"?note("Enter the Microsoft sign-in address. App entry is selected. After saving, choose their source rules."):emptyState("Nobody has access", "Grant access below.", "users")));
 }
 
 function readerLimitsCard(limits) {
@@ -1234,17 +1532,17 @@ function readerLimitsCard(limits) {
   const value = h("input", { placeholder: "address, domain or words", style: "width:220px" });
   const reason = h("input", { placeholder: "reason_code", value: "private_business" });
   const act = guard(async (data, msg) => { await post("/api/reader-limits", data); toast(msg); route(); });
-  return card({ title: "Reader Limits", flush: true,
+  return card({ title: "Reader limits", flush: true,
     sub: "Hide matching mail from one person, in every mailbox, every AI tool and the console, except emails that person is on. Not for console admins: they can remove their own limits.",
     foot: h("form", { class: "toolbar", onsubmit: e => { e.preventDefault();
         act({ action: "add", reader: reader.value, kind: kind.value, value: value.value, reason: reason.value }, "Limit added"); } },
       field("Reader", reader), field("Hide by", kind), field("Value", value), field("Reason", reason),
-      h("button", { class: "btn primary", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Add Limit")) },
+      h("button", { class: "btn primary", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Add limit")) },
   table([["Reader", r => r.reader_address], ["Hide by", r => KINDS[r.kind] || r.kind],
-    ["Value", r => h("span", { class: "mono" }, r.value)], ["Reason", r => badge(nice(r.reason_code))], ["Added By", r => r.created_by],
+    ["Value", r => h("span", { class: "mono" }, r.value)], ["Reason", r => badge(nice(r.reason_code))], ["Added by", r => r.created_by],
     ["", r => h("div", { class: "actions", style: "justify-content:flex-end" }, h("button", { class: "btn sm", onclick: () => act(
       { action: "remove", reader: r.reader_address, kind: r.kind, value: r.value }, "Limit removed") }, "Remove"))]],
-  limits, null, emptyState("No Reader Limits", "Everyone sees what their role allows. Add a limit below.", "shield")));
+  limits, null, emptyState("No reader limits", "Everyone sees what their role allows. Add a limit below.", "shield")));
 }
 
 // Reading access given in the database to one person (ci grant add), not by an Entra
@@ -1252,18 +1550,18 @@ function readerLimitsCard(limits) {
 function directGrantsCard(grants) {
   if (!grants.length) return null;
   const remove = guard(async g => {
-    const ok = await ask({ title: "Remove Direct Access?", danger: true, confirm: "Remove",
+    const ok = await ask({ title: "Remove direct access?", danger: true, confirm: "Remove",
       text: `${g.address || g.principal_id} will no longer read mail through this grant. Anything that signs in as this account (for example AMP) stops returning mail unless the account also has a role above.` });
     if (!ok) return;
     await post("/api/direct-grants", { action: "remove", id: g.id }); toast("Direct access removed"); route();
   });
-  return card({ title: "Direct Access", flush: true,
+  return card({ title: "Direct access", flush: true,
     sub: "Accounts given reading access in the database instead of a role above. Each reads every enrolled mailbox from the AI tools, and does not appear in Microsoft Entra's list." },
   table([
     ["Account", g => h("div", {}, h("div", { style: "font-weight:500" }, g.address || "Not named yet (no activity since the log was added)"),
       h("div", { class: "muted small mono" }, g.principal_id))],
     ["Reads", () => "Every enrolled mailbox"],
-    ["Added By", g => g.granted_by], ["Since", g => h("span", { class: "nowrap" }, short(g.valid_from))],
+    ["Added by", g => g.granted_by], ["Since", g => h("span", { class: "nowrap" }, short(g.valid_from))],
     ["", g => h("div", { class: "actions", style: "justify-content:flex-end" },
       h("a", { class: "btn sm ghost", href: `/activity?person=${encodeURIComponent(g.principal_id)}` }, "Activity"),
       h("button", { class: "btn sm", onclick: () => remove(g) }, "Remove"))],
@@ -1290,53 +1588,1205 @@ function riskFieldsCard(risk, acc) {
       h("button", { class: "btn sm primary", onclick: () => save(reader, risk.choices.filter(f => boxes[f].checked)) }, "Save"));
   };
   const reader = h("input", { placeholder: "agent-or-person@finishessolutions.com", style: "width:280px" });
-  return card({ title: "Risks Only Details", flush: true,
+  return card({ title: "Risks only details", flush: true,
     sub: "What each Risks Only account's AI answers show of a risk email. Email links, email text and mailbox names are never shown. Nothing chosen = counts and charts only. Everyone who sees that account's AI answers (for example every AMP user of a shared agent) sees what is chosen here.",
     foot: h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); save(reader.value.trim().toLowerCase(), []); } },
       field("Account", reader),
-      h("button", { class: "btn", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Add (Counts Only)")) },
+      h("button", { class: "btn", type: "submit", style: "align-self:flex-end" }, icon("plus"), "Add (counts only)")) },
   table([
     ["Account", r => h("div", {}, h("div", {}, r), holders.includes(r) ? null
       : h("div", { class: "muted small" }, acc ? "No Risks Only role: these details apply only once it is granted" : ""))],
     ["Shows", r => editor(r, (saved[r] && saved[r].fields) || [])],
-    ["Changed By", r => saved[r] ? h("span", { class: "muted small" }, saved[r].updated_by) : h("span", { class: "muted" }, "Counts only (default)")],
-  ], readers, null, emptyState("No Risks Only Accounts", "Grant Risks Only above, or add an account below.", "shield")));
+    ["Changed by", r => saved[r] ? h("span", { class: "muted small" }, saved[r].updated_by) : h("span", { class: "muted" }, "Counts only (default)")],
+  ], readers, null, emptyState("No risks only accounts", "Grant Risks Only under App roles or add an account below.", "shield")));
+}
+
+// App entry is assigned in Entra. A saved individual policy overrides group and legacy grants.
+function permissionCard(acc, inventory, mcp=false, preset="") {
+  const policies=mcp?inventory.mcp_policies:inventory.policies;
+  const boxes=Object.entries(mcp?inventory.tools:{}).map(([key,label])=>{
+    const input=h("input",{type:"checkbox",value:key});
+    return {key,input,label};
+  });
+  const tools=()=>boxes.filter(b=>b.input.checked).map(b=>b.key);
+  const checks=h("fieldset",{class:"ci-permissions"},
+    h("legend",{},"Allowed MCP tools"),
+    boxes.map(({input,label,key})=>h("label",{class:"check"},input,
+      h("span",{},label,h("small",{},key)))));
+
+  const readers = acc.people.filter(p => p.type === "User");
+  const label = id => readers.find(p => p.id === id)?.name || id;
+  const names = { email: "Email", teams: "Teams", dialpad: "Dialpad", fireflies: "Fireflies" };
+  const modes = { own: "Own mailbox or participation", account: "Specific mailbox, account, chat or channel",
+    among: "Only among selected people", any: "Any conversation involving a selected person", risks: "Risks only",
+    signals: "Project signals only (Relay)", all: "Everyone in this source" };
+  if(mcp) modes.thread="One conversation by communication ID";
+  const option = ([v,t]) => h("option", { value:v }, t);
+  const select = obj => h("select", {}, Object.entries(obj).map(option));
+  const kind = select({ person: "One reader", group: "Reader group" });
+  const choose = h("select", { "aria-label":"Reader or group" });
+  const selectedMembers=new Set();
+  const memberFilter=h("input",{type:"search",placeholder:"Search by name or email","aria-label":"Search group members"});
+  const peopleList=h("div",{class:"ci-member-list"}), memberTotal=h("small",{class:"muted","aria-live":"polite"});
+  const countMembers=()=>memberTotal.textContent=selectedMembers.size+" selected";
+  function paintMembers(){
+    countMembers();
+    const term=memberFilter.value.trim().toLowerCase();
+    const options=readers.map(p=>[p.id,p.name,p.upn]);
+    // Preserve saved members even when Entra no longer lists their sign-in role.
+    for(const id of selectedMembers)if(!readers.some(p=>p.id===id))options.push([id,"Role unavailable",id]);
+    peopleList.replaceChildren(...options.filter(row=>row.join(" ").toLowerCase().includes(term)).map(([id,title,address])=>
+      h("label",{},h("input",{type:"checkbox",checked:selectedMembers.has(id),onchange:e=>{
+        if(e.target.checked)selectedMembers.add(id);else selectedMembers.delete(id);countMembers();
+      }}),h("span",{},title||address,address&&title?h("small",{},address):null))));
+    if(!peopleList.childElementCount)peopleList.append(note("No matching people."));
+  }
+  memberFilter.oninput=paintMembers;
+  const name=h("input",{placeholder:"Group name"});
+  const groupBox=h("div",{class:"ci-group-fields"},field("Group name",name),
+    h("div",{class:"ci-members"},h("div",{},h("strong",{},"Members"),memberTotal),memberFilter,peopleList));
+  const from = select(names), mode = select(modes);
+  const targets = h("input", {style:"width:100%",placeholder:"Addresses separated by commas"});
+  const scope = h("select", {});
+  const subject = h("div", {class:"ci-rule-target"});
+  const list=h("div",{class:"ci-current-rules","aria-live":"polite"});
+  const effective=h("div",{class:"ci-effective muted small"});
+  const ruleCount=h("span",{class:"muted small"});
+  let rows = [], saved = null;
+  function scopeOption(s){
+    const key=s.native_scope_id||s.id, title=s.display_label;
+    const type=nice(s.scope_kind).replace(/^Teams /i,"");
+    const id=key.length>36?key.slice(0,16)+"…"+key.slice(-12):key;
+    return h("option",{value:s.id,title:key,"data-detail":title && title!==key?type+" · "+id:type},
+      title && title!==key?title:id);
+  }
+  const describe = r => [names[r.source], modes[r.mode], ...(r.values || []).map(v => {
+    const s = inventory.scopes.find(s => s.id === v);
+    return s ? s.display_label===s.native_scope_id?s.display_label:s.display_label + " (" + s.native_scope_id + ")" : v;
+  })].join(" · ");
+  const paint = () => {
+    ruleCount.textContent=rows.length+(rows.length===1?" rule":" rules");
+    list.replaceChildren(...rows.map((r,i) => h("div",{class:"ci-access-rule"},
+      h("span",{},describe(r)),h("button",{class:"btn sm ghost",onclick:()=>{rows.splice(i,1);paint();}},"Remove"))));
+    if (!rows.length) list.append(note(kind.value === "group" ? "This group grants no content. Other managed grants still apply." :
+      "No content selected. Saving blocks access through this policy.", "warn"));
+  };
+  const load = () => {
+    targets.value = "";
+    scope.value = "";
+    saved = policies.find(p => p.policy_key === kind.value + ":" + choose.value);
+    for(const b of boxes) b.input.checked=!!saved?.tools.includes(b.key);
+    name.value = saved?.name || "";
+    selectedMembers.clear();
+    if(kind.value==="group"){
+      for(const id of saved?.members||[])selectedMembers.add(id);
+      memberFilter.value="";paintMembers();
+    }
+    rows = [...(saved?.grants || [])];
+    const inherited = policies.filter(p => p.policy_key.startsWith("group:") && p.members.includes(choose.value));
+    effective.textContent = kind.value === "person" ? (saved ? "Individual policy overrides all groups and legacy mail access." :
+      inherited.length ? "Inherited until you save an individual policy. " + inherited.map(g => g.name + " · " + g.grants.map(describe).join(", ")).join(" / ") :
+      "No managed policy yet. Saving replaces any legacy mail access.") : "Members with individual policies keep those limits.";
+    if(mcp) effective.textContent=kind.value==="group"?"Each group allows its selected tools only on its selected data. Personal MCP limits override groups.":
+      saved?"Personal MCP limits override MCP groups. Reader permissions still apply.":
+      inherited.length?"Inherited MCP groups · "+inherited.map(g=>g.name+" ("+g.tools.length+" tools)").join(", "):
+      inventory.managed_mcp.includes(choose.value)?"No remaining MCP grants. MCP is blocked.":"No separate MCP limits yet. Current reader access applies.";
+    paint();
+  };
+  const switchTarget = () => {
+    groupBox.hidden = kind.value !== "group";
+    choose.replaceChildren(...(kind.value === "person" ? readers.map(p=>option([p.id,p.name && p.upn ? p.name+" · "+p.upn : p.upn || p.name])) :
+      [option(["","New group"]),...policies.filter(p=>p.policy_key.startsWith("group:")).map(p=>option([p.policy_key.slice(6),p.name]))]));
+    load();
+  };
+  const inputs = () => {
+    targets.value = "";
+    const signals = mode.querySelector('option[value="signals"]');
+    signals.hidden = signals.disabled = !["teams","dialpad","fireflies"].includes(from.value);
+    if (signals.disabled && mode.value === "signals") mode.value = "own";
+    scope.replaceChildren(option(["","Select a container"]),...inventory.scopes.filter(s=>s.source===from.value)
+      .map(scopeOption));
+    subject.replaceChildren();
+    targets.placeholder=mode.value==="thread"?"Paste a copied communication ID":"Addresses separated by commas";
+    if(mode.value==="thread") subject.append(field("Thread, call or meeting",targets));
+    if (mode.value === "signals") subject.append(note("Live project signals across this source. No conversation text or history."));
+    if (mode.value === "account" && from.value !== "email") subject.append(field("Account or conversation",scope));
+    else if (["account","among","any"].includes(mode.value)) subject.append(field(mode.value === "account" ? "Mailbox addresses" : "Participant addresses", targets));
+  };
+  choose.onchange = load; kind.onchange = switchTarget; mode.onchange = from.onchange = inputs;
+  if(preset.startsWith("group:"))kind.value="group";
+  switchTarget(); inputs();
+  if(preset){
+    choose.value=preset.replace(/^group:/,"");load();
+  }
+  const add = guard(async () => {
+    const values = mode.value === "account" && from.value !== "email" ? [scope.value].filter(Boolean) :
+      targets.value.split(",").map(v=>v.trim().toLowerCase()).filter(Boolean);
+    if (["account","among","any","thread"].includes(mode.value) && !values.length) throw new Error("Select the scope first.");
+    rows.push({source:from.value,mode:mode.value,values}); paint(); inputs();
+  });
+  const save = guard(async () => {
+    const group = kind.value === "group";
+    const ids = group ? Array.from(selectedMembers) : [choose.value];
+    const title = group ? name.value.trim() : label(choose.value);
+    if (!title || (!saved && !ids.length)) throw new Error("Choose a reader or name the reader group and select members.");
+    const exceptions = group ? ids.filter(id=>policies.some(p=>p.policy_key==="person:"+id)).map(label) : [];
+    if (!await ask({title:mcp?"Review MCP limits":"Review communication access",confirm:"Save access",danger:rows.some(r=>["all","any"].includes(r.mode)),
+      text:[title,ids.map(label).join(", "),...rows.map(describe), !rows.length && "No grants",
+        mcp && (tools().length?"Allowed tools · "+tools().join(", "):"No MCP tools enabled"),
+        mcp ? "Reader permissions still apply. This change only limits MCP." : group ? "Group grants combine. Removed members keep only other managed grants." : "This replaces group and legacy access.",
+        exceptions.length && "Individual overrides remain for " + exceptions.join(", ")].filter(Boolean).join(" • ")})) return;
+    await post("/api/reader-policies",{channel:mcp?"mcp":"reader",tools:tools(),policy_key:kind.value+":"+(choose.value || crypto.randomUUID()),
+      members:ids,name:title,grants:rows,revision:saved?.revision || 0});
+    toast(mcp?"MCP limits saved":"Communication access saved"); route();
+  });
+  const coverage=mcp?null:h("details",{class:"ci-coverage"},h("summary",{},"Source coverage"),
+      inventory.health.length ? inventory.health.map(row=>h("p",{},names[row.provider]," · ",row.dataset,
+        row.enabled ? " · enabled" : " · paused"," · ",row.stream || "No completed run"," · ",
+        row.through_at ? "Synced through " + commDate(row.through_at,true) : row.last_check ? "In progress" : "Waiting for first capture",
+        row.searchable != null ? " · " + row.searchable + " searchable messages" : "",
+        row.provider === "teams" ? " · " + row.teams_checked + " teams and " + row.accounts_checked + " accounts checked" : "",
+        row.gaps ? " · " + row.gaps + " incomplete" : "",
+        row.counts?.missing_text ? " · " + row.counts.missing_text + " without text" : "")) :
+        note("No new source has been enabled."));
+  return card({class:"ci-policy",title:mcp?"MCP access limits":"Communication access",sub:mcp?
+    "Choose the data and tools this person or group can use through MCP. Reader access is always required. To restrict a thread, copy the ID from one of its messages. Unchecked tools are blocked.":"Grant App entry under App roles first. Each rule covers one source. Group membership here is separate from the chat or mailbox a reader can see."},
+    h("section",{class:"ci-policy-block"},
+      h("h3",{},"Who gets access"),
+      h("div",{class:"ci-policy-recipient"},field("Grant to",kind),field("Reader or group",choose)),
+      groupBox,effective),
+    h("section",{class:"ci-policy-block"},
+      h("h3",{},"Source rules",ruleCount),list,
+      h("div",{class:"ci-rule-fields"},field("Source",from),field("Access",mode),subject,
+        h("button",{class:"btn",type:"button",onclick:add},icon("plus"),"Add rule"))),
+    mcp?checks:null,
+    mcp?note("Downloads, temporary links and email exports are separate permissions. Search and reading tools can return indexed text. Removing the last group blocks MCP."):null,
+    h("div",{class:"ci-policy-footer"},coverage,
+      h("button",{class:"btn primary",onclick:save},mcp?"Review MCP limits":"Review and save")));
+}
+
+// Shared reading surface. Each source keeps its server-side visibility rules.
+const SOURCES = {
+  all: ["All sources", "inbox"], email: ["Email", "mail"], teams: ["Teams", "bubble"],
+  dialpad: ["Dialpad", "phone"], fireflies: ["Fireflies", "video"], risks: ["Risks", "alert"],
+};
+const sourceTitle = key => SOURCES[key]?.[0] || "Communication";
+const SOURCE_FILTERS = ["all", "email", "teams", "dialpad", "fireflies"];
+function sourceFilters(source, href) {
+  return h("nav", {class:"ci-sources", "aria-label":"Filter by source"}, SOURCE_FILTERS.map(key =>
+    h("a", {class:key===source?"on":"", href:href(key), "aria-current":key===source?"page":null},
+      icon(SOURCES[key][1]), sourceTitle(key))));
+}
+const sourceUrl = (path, source, extra) => {
+  const q = new URLSearchParams();
+  if (source && source !== "all") q.set("source", source);
+  for (const [key,value] of Object.entries(extra)) if (value) q.set(key,value);
+  return path + (q.size ? "?" + q : "");
+};
+const commLink = (source, extra = {}) => sourceUrl("/conversations", source, extra);
+const intelligenceSearch = (source, extra = {}) => sourceUrl("/search", source, extra);
+function commDate(value, full = false) {
+  if (!value) return "Time unavailable";
+  const then = new Date(value);
+  if (!Number.isFinite(+then)) return "Time unavailable";
+  const today = new Date(), yesterday = new Date();
+  yesterday.setDate(today.getDate()-1);
+  const time = then.toLocaleTimeString("en-US", {hour:"numeric",minute:"2-digit", ...(full ? {timeZoneName:"short"} : {})});
+  if (!full && today.toDateString() === then.toDateString()) return "Today, " + time;
+  if (!full && yesterday.toDateString() === then.toDateString()) return "Yesterday, " + time;
+  return then.toLocaleDateString("en-US", {month:"short",day:"numeric",
+    ...(full || then.getFullYear() !== today.getFullYear() ? {year:"numeric"} : {}),
+    ...(full ? {weekday:"short"} : {})}) + " · " + time;
+}
+const personLabel = p => p?.name || p?.address || "";
+function commInfo(r) {
+  const d = r.details || {}, people = (d.recipients || []).filter(personLabel);
+  const kind = {oneOnOne:"Direct chat",group:"Group chat",meeting:"Meeting chat",channel:"Channel",chat:"Chat"}[d.room_type];
+  const type = {email:"Email", teams:kind || (r.kind === "channel_message" ? "Channel" : "Chat"),
+    dialpad:r.kind === "call" ? "Call" : "Text message",fireflies:"Meeting"}[r.provider] || "Project risk";
+  const author = personLabel(d.sender) || r.sender || (r.provider === "fireflies" ? "Host unavailable" : "Sender unavailable");
+  const audience = people.slice(0,2).map(personLabel).join(", ") + (people.length > 2 ? " +" + (people.length-2) : "");
+  const room = [d.team,d.room].filter(Boolean).join(" / ");
+  const context = room || (r.provider === "teams" && audience ? "To " + audience : r.mailbox || type);
+  const heading = r.subject || (r.title && !["Teams message","Dialpad message","Dialpad call"].includes(r.title) ? r.title : context);
+  const excerpt = d.file_only || r.chunk_kind==="attachment_text" ? "" :
+    r.excerpt || r.excerpts?.find(x=>x.source!=="attachment")?.text || r.summary_ai || r.risk_ai || r.properties_ai?.join(", ") || "";
+  const preview=["teams","dialpad"].includes(r.provider) && r.kind!=="call"?messagePreview(excerpt):excerpt;
+  return {d,people,type,author,audience,room,heading,context,excerpt:preview,time:r.occurred_at || r.received_at};
+}
+function commTag(key) {
+  return h("span",{class:"ci-source"},icon(SOURCES[key]?.[1] || "alert"),sourceTitle(key));
+}
+function dialpadTag(r) {
+  const call = r.kind === "call";
+  return h("span", {class:"ci-source ci-medium" + (call ? " ci-call" : "")},
+    icon(call ? "phone" : "bubble"), call ? "Dialpad call" : "Dialpad text");
+}
+
+function elapsed(ms) {
+  if (ms == null) return "";
+  const seconds = Math.floor(ms/1000);
+  return Math.floor(seconds/60) + ":" + String(seconds%60).padStart(2,"0");
+}
+
+async function readCall(r, holder) {
+  const url = "/api/conversations?id=" + encodeURIComponent(r.communication_id);
+  const call = (await api(url+"&view=transcript")).results[0];
+  if (!call) return holder.replaceChildren(note("This transcript is no longer available."));
+  const recap = h("section",{class:"ci-recap"});
+  function showSummary(text,native) {
+    recap.replaceChildren(h("h3",{},native ? "Dialpad AI recap" : "AI summary · Communication Intelligence"),
+      h("p",{},text),h("small",{},"AI-generated. Check decisions and commitments against the transcript."));
+  }
+  if (call.summary || call.generated_summary) {
+    showSummary(call.summary || call.generated_summary,!!call.summary);
+    if (call.summary && call.generated_summary) recap.append(h("h3",{},"Communication Intelligence summary"),h("p",{},call.generated_summary));
+  } else {
+    const make = h("button",{type:"button",class:"btn sm"},"Summarize call");
+    make.onclick=guard(async()=>{
+      make.disabled=true; make.textContent="Summarizing…";
+      try {
+        const result=await post("/api/conversations/summary",{id:r.communication_id});
+        showSummary(result.text,result.native);
+      } finally { make.disabled=false; make.textContent="Summarize call"; }
+    });
+    recap.append(h("div",{class:"ci-recap-row"},h("h3",{},"AI summary"),make),
+      h("small",{},"No Dialpad recap yet. Generate a summary from this transcript in Azure."));
+  }
+  const save = h("button",{type:"button",class:"btn sm"},icon("download"),"Export transcript");
+  save.onclick=guard(async()=>{
+    save.disabled=true;
+    try {
+      // Reauthorize the active version on every download.
+      const fresh=(await api(url+"&view=export")).results[0];
+      if (!fresh || fresh.version!==call.version) return toast("Call changed or unavailable. Refresh before exporting.");
+      const d=fresh.details || {};
+      const lines=["Dialpad call",commDate(fresh.occurred_at,true),
+        "From  "+personLabel(d.sender),"To  "+(d.recipients||[]).map(personLabel).join(", "),""];
+      for (const part of fresh.segments) lines.push((part.start_ms==null?"":"["+elapsed(part.start_ms)+"] ")+part.text);
+      const link=URL.createObjectURL(new Blob([lines.join("\n\n")],{type:"text/plain;charset=utf-8"}));
+      const a=h("a",{href:link,download:"Dialpad-"+new Date(fresh.occurred_at).toISOString().slice(0,19).replace(/:/g,"-")+".txt"});
+      document.body.append(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(link),30000);
+    } finally { save.disabled=false; }
+  });
+  const body=h("section",{class:"ci-transcript"});
+  const blocks=call.segments.map(part=>{
+    const node=h("div",{class:"ci-speech"},part.text);
+    body.append(h("div",{class:"ci-turn"},h("span",{class:"ci-stamp"},elapsed(part.start_ms)),node));
+    return {node,text:part.text};
+  });
+  holder.append(recap,h("div",{class:"ci-transcript-head"},h("h3",{},"Transcript"),save),
+    transcriptFind(blocks).bar,body);
+}
+function transcriptFind(blocks) {
+  const search=h("input",{type:"search",placeholder:"Find in transcript","aria-label":"Find in transcript"});
+  const count=h("span",{"aria-live":"polite",class:"ci-hit-count"});
+  const arrows = [-1,1].map(dir=>h("button",{class:"btn ghost sm",type:"button",
+    "aria-label":dir<0?"Previous match":"Next match",onclick:()=>jump(dir)},icon(dir<0?"up":"down")));
+  let hits=[], position=0;
+  function jump(direction) {
+    arrows.forEach(a=>a.disabled=!hits.length);
+    if(!hits.length) {count.textContent=search.value.trim()?"No matches":""; return;}
+    hits[position].classList.remove("active");
+    position=(position+direction+hits.length)%hits.length;
+    count.textContent=(position+1)+" of "+hits.length;
+    hits[position].classList.add("active");
+    const hit=hits[position], pane=hit.closest(".ci-detail");
+    if(pane && matchMedia("(min-width: 1051px)").matches){
+      pane.scrollTop+=hit.getBoundingClientRect().top-pane.getBoundingClientRect().top-pane.clientHeight/2;
+    }else hit.scrollIntoView({block:"center",inline:"nearest"});
+  }
+  function highlight() {
+    const term=search.value.trim().toLocaleLowerCase();
+    hits=[]; position=0;
+    for(const {node,text,visible} of blocks) {
+      if(visible===false)continue;
+      if (!term) {node.textContent=text; continue;}
+      const lower=text.toLocaleLowerCase();
+      let start=0, at=lower.indexOf(term);
+      node.replaceChildren();
+      while(at>=0) {
+        const mark=h("mark",{},text.slice(at,at+term.length));
+        hits.push(mark); node.append(text.slice(start,at),mark);
+        start=at+term.length; at=lower.indexOf(term,start);
+      }
+      node.append(text.slice(start));
+    }
+    jump(0);
+  }
+  search.oninput=highlight;
+  search.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();jump(e.shiftKey?-1:1);}};
+  jump(0);
+  return {bar:h("div",{class:"ci-find"},icon("search"),search,count,arrows),refresh:highlight};
+}
+
+// Meeting text always comes from the authorized, screened publication. Notes
+// stay separate even when a search match opens directly on the notes tab.
+function meetingTime(ms) {
+  if(ms==null)return "—";
+  const seconds=Math.round(ms/1000), two=n=>String(n).padStart(2,"0");
+  return (seconds>=3600?Math.floor(seconds/3600)+":"+two(Math.floor(seconds/60)%60):Math.floor(seconds/60))+":"+two(seconds%60);
+}
+const speakerName=s=>s?.name || (s?"Speaker "+(s.id+1):"Transcript");
+function speakerBadge(s) {
+  return h("span",{class:"ci-initials ci-voice","data-tone":(s?.id||0)%6,"aria-hidden":"true"},initials(speakerName(s)));
+}
+function meetingStats(data,choose) {
+  const speakers=[...data.speakers].sort((a,b)=>(b.share||0)-(a.share||0));
+  const stat=(value,label)=>h("div",{},h("strong",{},value),h("span",{},label));
+  const summary=h("div",{class:"ci-stats-summary"},
+    stat(meetingTime(data.duration_ms),"Length"),
+    stat(speakers.length||"—","Speakers"),
+    stat(speakers.length?num(speakers.reduce((n,s)=>n+s.words,0)):"—","Words"));
+  if(!speakers.length)return [summary,emptyState("No speaker data","This meeting has no timed speech to analyze.","chart")];
+  const percent=s=>s.share==null?"—":(s.share>0&&s.share<0.1?"<0.1":s.share.toFixed(1))+"%";
+  const canFilter=s=>data.timed && data.segments.some(turn=>turn.speaker===s.id);
+  const meter=h("div",{class:"ci-voice-meter","aria-hidden":"true"},speakers.filter(s=>s.share>0).map(s=>
+    h("span",{"data-tone":s.id%6,style:"width:"+s.share+"%",title:speakerName(s)+" · "+percent(s)})));
+  const rows=speakers.map(s=>{
+    const info=h("div",{class:"ci-speaker-name"},speakerBadge(s),h("strong",{},speakerName(s)));
+    return h("div",{class:"ci-speaker-stat"},
+      canFilter(s)?h("button",{type:"button",class:"ci-speaker-link",title:"View this speaker in the transcript",
+        "aria-label":"Show transcript for "+speakerName(s),onclick:()=>choose(s)},info):info,
+      h("strong",{},percent(s)),h("span",{},meetingTime(s.speech_ms)),h("span",{},num(s.words)),h("span",{},s.wpm==null?"—":num(s.wpm)));
+  });
+  return [summary,h("section",{class:"ci-stat-section"},h("h3",{},"Share of speaking time"),meter,
+    h("div",{class:"ci-speaker-stat ci-speaker-legend"},["Speaker","Share","Time","Words","WPM"].map(t=>h("span",{},t))),
+    rows,h("small",{class:"ci-stats-foot"},
+      "Share measures each speaker’s portion of all speaking time. Meeting length includes pauses. WPM means words per minute of speech. ",
+      speakers.some(s=>s.estimated)?"Some values are estimated from timed speech. ":"Fireflies supplied these figures. ",
+      data.timed?"Select a speaker to read their turns.":""))];
+}
+function meetingTranscript(data) {
+  const body=h("div",{class:"ci-meeting-lines"});
+  const filter=h("select",{"aria-label":"Filter transcript by speaker"},h("option",{value:""},"All speakers"),
+    data.speakers.map(s=>h("option",{value:String(s.id)},speakerName(s))));
+  const turns=[];
+  for(const line of data.segments) {
+    const last=turns.at(-1);
+    if(last && line.speaker!=null && line.speaker===last.speaker && last.text.length+line.text.length<610 &&
+        (last.end_ms==null || line.start_ms==null || line.start_ms-last.end_ms<7500)) {
+      last.text+=" "+line.text;
+      last.end_ms=line.end_ms;
+    } else turns.push({...line});
+  }
+  const blocks=turns.map(turn=>{
+    const speaker=data.speakers[turn.speaker], node=h("p",{},turn.text);
+    const el=h("article",{class:"ci-meeting-turn"},speakerBadge(speaker),
+      h("div",{},h("div",{class:"ci-voice-heading"},h("strong",{},speakerName(speaker)),
+        turn.start_ms==null?null:h("time",{},meetingTime(turn.start_ms))),node));
+    body.append(el);
+    return {node,text:turn.text,el,visible:true,speaker:turn.speaker};
+  });
+  const find=transcriptFind(blocks);
+  const select=id=>{
+    filter.value=id;
+    for(const block of blocks){
+      block.visible=!id||String(block.speaker)===id;
+      block.el.hidden=!block.visible;
+    }
+    find.refresh();
+  };
+  filter.onchange=()=>select(filter.value);
+  if(data.timed && data.speakers.length) find.bar.append(filter);
+  return {select,nodes:turns.length?[find.bar,body]:[emptyState("Transcript unavailable","The meeting may have notes only.","bubble")]};
+}
+async function readMeeting(r,holder) {
+  const wait=h("div",{class:"empty",role:"status"},"Opening meeting…");
+  holder.append(wait);
+  const data=(await api("/api/conversations?"+new URLSearchParams({view:"meeting",id:r.communication_id}))).results[0];
+  if(!data)return holder.replaceChildren(note("This meeting is no longer available to you."));
+  if(!holder.isConnected)return;
+  const tabs=h("div",{class:"ci-thread-tabs",role:"tablist","aria-label":"Meeting views"});
+  const panel=h("section",{class:"ci-meeting-panel",id:"meeting-panel",role:"tabpanel"});
+  const bar=h("div",{class:"ci-thread-bar"},tabs);
+  wait.replaceWith(bar,panel);
+  const transcript=meetingTranscript(data);
+  const notes=data.notes.map(n=>{
+    const parts=n.text.split("\n");
+    const label=n.generated?"AI summary":(["Overview","Summary","Action items","Keywords"].includes(parts[0])?parts.shift():"Meeting notes");
+    return h("section",{class:"ci-note-section"},h("h3",{},label==="Action items"?"Action items from Fireflies":label),
+      h("p",{},parts.join("\n")));
+  });
+  function activate(view,initial=false) {
+    for (const tab of tabs.children) {
+      const on=tab.dataset.key===view;
+      tab.setAttribute("aria-selected",String(on)); tab.tabIndex=on?0:-1;
+      if(on)panel.setAttribute("aria-labelledby",tab.id);
+    }
+    panel.dataset.view=view;
+    if(view==="transcript")panel.replaceChildren(...transcript.nodes);
+    if(view==="notes")panel.replaceChildren(...(notes.length?notes:[emptyState("No meeting notes","Fireflies has not provided a recap.","file")]));
+    if(view==="analytics")panel.replaceChildren(...meetingStats(data,s=>{
+      activate("transcript");
+      transcript.select(String(s.id));
+      panel.querySelector("select")?.focus({preventScroll:true});
+    }));
+    if(!initial){
+      const pane=holder.closest(".ci-detail");
+      if(matchMedia("(max-width:1050px)").matches){
+        if(bar.getBoundingClientRect().top<58)bar.scrollIntoView({block:"start"});
+      }else pane.scrollTop=0;
+    }
+  }
+  for(const [key,label,glyph] of [["transcript","Transcript","bubble"],["notes","Notes","file"],["analytics","Analytics","chart"]]){
+    tabs.append(h("button",{type:"button",role:"tab",id:"meeting-"+key,"data-key":key,"aria-controls":panel.id,
+      onclick:()=>activate(key)},icon(glyph),label));
+  }
+  tabKeys(tabs);
+  const noteMatch=["provider_summary","ai_summary"].includes(r.chunk_kind);
+  activate(data.notes.length && (noteMatch || !data.segments.length)?"notes":"transcript",true);
+}
+function tabKeys(tabs) {
+  tabs.onkeydown=e=>{
+    const i=Array.from(tabs.children).indexOf(e.target), n=tabs.children.length;
+    const j={ArrowLeft:(i+n-1)%n,ArrowRight:(i+1)%n,Home:0,End:n-1}[e.key];
+    if(j===undefined)return;
+    e.preventDefault();tabs.children[j].focus();tabs.children[j].click();
+  };
+}
+
+// A vCard is untrusted message content. Use only display fields. Never fetch a PHOTO,
+// follow a URL, interpret HTML or use a shared contact as the sender's identity.
+function sharedContact(body) {
+  const names={}, entries=[], labels=new Map();
+  const clean=value=>value.replace(/\\([nN,;\\])/g,(_,c)=>/[nN]/.test(c)?" ":c)
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g," ").trim();
+  const fields=value=>value.split(/(?<!\\);/).map(clean);
+  const lines=body.replace(/\r\n?/g,"\n").replace(/\n[ \t]/g,"").split("\n");
+  for(const line of lines){
+    const match=/^(?:([\w-]+)\.)?(FN|N|ORG|TITLE|TEL|EMAIL|X-ABLABEL)(;[^:]*)?:(.*)$/i.exec(line.trim());
+    if(!match)continue;
+    const [,group="",field,params="",raw]=match, key=field.toUpperCase();
+    if(/(?:^|;)encoding=(?:b|base64)(?:;|$)/i.test(params))continue;
+    const value=clean(raw);
+    if(!value)continue;
+    if(key==="FN")names.full=value;
+    if(key==="N"){
+      const [last,first,middle,prefix,suffix]=fields(raw);
+      names.structured=[prefix,first,middle,last,suffix].filter(Boolean).join(" ");
+    }
+    if(key==="ORG")names.company=fields(raw).filter(Boolean).join(" · ");
+    if(key==="TITLE")names.role=value;
+    if(key==="X-ABLABEL" && group)labels.set(group,value.replace(/^_\$!<|>!\$_$/g,""));
+    if(key!=="TEL"&&key!=="EMAIL")continue;
+    const phone=key==="TEL";
+    const text=phone?value.replace(/^tel:/i,""):value.replace(/^mailto:/i,"");
+    if(!text || entries.some(e=>e.phone===phone&&e.text===text))continue;
+    const tags=params.toLowerCase().split(/[;=,"]/);
+    const label=tags.includes("fax")?"Fax":tags.includes("cell")?"Mobile":tags.includes("work")?(phone?"Work phone":"Work email"):tags.includes("home")?(phone?"Home phone":"Home email"):phone?"Phone":"Email";
+    entries.push({phone,text,group,label});
+  }
+  const name=names.full || names.structured || names.company;
+  if(!name && !entries.length)return null;
+  return {name:name||"Shared contact",about:[names.role,names.company].filter(v=>v&&v!==name).join(" · "),
+    entries:entries.map(e=>({...e,label:labels.get(e.group)||e.label})).sort((a,b)=>Number(b.phone)-Number(a.phone))};
+}
+function messageParts(text){
+  if(!/BEGIN:VCARD/i.test(text))return [text];
+  const parts=[];
+  let start=0;
+  for(const m of text.matchAll(/BEGIN:VCARD[ \t]*[\r\n]+([\s\S]*?)END:VCARD\b/gi)){
+    const card=sharedContact(m[1]);
+    if(!card)continue;
+    const before=text.slice(start,m.index).trimEnd();
+    if(before)parts.push(before);
+    parts.push(card);
+    start=m.index+m[0].length;
+  }
+  if(!parts.length)return [text];
+  const after=text.slice(start).trimStart();
+  if(after)parts.push(after);
+  return parts;
+}
+function messagePreview(text){
+  const preview=messageParts(text).map(part=>typeof part==="string"?part:"Contact · "+part.name).join(" · ");
+  return /^BEGIN:VCARD\s/i.test(preview)?"Shared contact":preview;
+}
+function markedMessage(value,term) {
+  if(!term)return [value];
+  const pattern=new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"giu");
+  const out=[];
+  let start=0;
+  for(const m of value.matchAll(pattern)){
+    out.push(value.slice(start,m.index),h("mark",{},m[0]));
+    start=m.index+m[0].length;
+  }
+  out.push(value.slice(start));
+  return out;
+}
+function contactTile(card,term){
+  const content=value=>markedMessage(value,term);
+  return h("section",{class:"ci-contact","aria-label":"Shared contact, "+card.name},
+    h("header",{},h("span",{class:"ci-initials","aria-hidden":"true"},initials(card.name)),
+      h("div",{},h("small",{},"Shared contact"),h("strong",{},content(card.name)),
+        card.about?h("span",{},content(card.about)):null)),
+    card.entries.map(({phone,label,text})=>{
+      const dial=text.replace(/[\s().-]/g,"");
+      const href=phone?(/^\+?\d{3,20}$/.test(dial)?"tel:"+dial:null):
+        (/^[^@\s?&#%:]+@[^@\s?&#%:]+\.[^@\s?&#%:]+$/.test(text)?"mailto:"+encodeURIComponent(text).replace("%40","@"):null);
+      const action=phone?"Copy phone number":"Copy email address";
+      return h("div",{class:"ci-contact-field"},icon(phone?"phone":"mail"),
+        h("div",{},h("small",{},label),
+          href?h("a",{href},content(text)):h("span",{},content(text))),
+        h("button",{type:"button",title:action,"aria-label":action+" for "+card.name,
+          onclick:guard(async()=>{await navigator.clipboard.writeText(text);toast(phone?"Phone number copied":"Email address copied");})},icon("copy")));
+    }));
+}
+
+function threadPost(item, {selected=false, term="", jump, filesOnly=false}={}) {
+  const {d,author,time}=commInfo(item);
+  const stamp=new Date(time), files=d.files?.length?h("div",{}):null;
+  if(files)void commFiles(item,files);
+  const speech=!filesOnly && !d.file_only && item.excerpt?h("div",{class:"ci-speech"}):null;
+  if(speech) {
+    const parts=messageParts(item.excerpt);
+    for(const part of parts){
+      if(typeof part==="string")speech.append(...markedMessage(part,term.trim()));
+      else speech.append(contactTile(part,term.trim()));
+    }
+  }
+  const day=stamp.toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric",year:"numeric"});
+  return h("article",{class:"ci-post"+(selected?" selected":""),role:"listitem",
+      "data-day":day,"aria-current":selected?"true":null},
+    h("div",{class:"ci-post-head"},
+      h("div",{class:"ci-post-author",title:d.sender?.address||author},
+        h("span",{class:"ci-initials","aria-hidden":"true"},initials(author)),h("strong",{},author)),
+      h("time",{datetime:time,title:commDate(time,true)},stamp.toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit"}))),
+    speech,files,selected?h("small",{class:"ci-selected-note"},"Selected message"):null,
+    jump?h("button",{class:"ci-jump",type:"button",onclick:()=>jump(item)},"Show in conversation",icon("right")):null);
+}
+function markThreadDays(thread) {
+  let previous;
+  for (const post of thread.children) {
+    post.classList.toggle("ci-new-day",post.dataset.day!==previous);
+    previous=post.dataset.day;
+  }
+}
+
+function threadChart(data) {
+  const days=["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
+  const grid=h("div",{class:"ci-hours",role:"group","aria-label":"Messages by weekday and hour"});
+  const readout=h("div",{class:"ci-slot-value","aria-live":"polite"});
+  const cells=[],counts=Array(168).fill(0);
+  for(const entry of data.slots) counts[entry.day*24+entry.hour]=entry.sent;
+  const peak=Math.max(...counts), busiest=counts.indexOf(peak);
+  const hour=value=>(value%12||12)+(value<12?" AM":" PM");
+  function describe(i) {
+    return days[Math.floor(i/24)]+" · "+hour(i%24)+" – "+hour((i+1)%24)+" · "+
+      num(counts[i])+(counts[i]===1?" message":" messages");
+  }
+  function showSlot(i){
+    const last=grid.querySelector(".active");
+    if(last){last.classList.remove("active");last.tabIndex=-1;}
+    cells[i].classList.add("active");cells[i].tabIndex=0;
+    readout.textContent=describe(i);
+  }
+  grid.append(h("span",{}));
+  for(let j=0;j<24;j+=4)grid.append(h("span",{class:"ci-axis-hour"},hour(j)));
+  days.forEach((day,row)=>{
+    grid.append(h("span",{class:"ci-axis-day"},day.slice(0,3)));
+    for(let j=0;j<24;j++){
+      const i=row*24+j, n=counts[i];
+      const level=n?Math.ceil(5*Math.sqrt(n/peak)):0;
+      const label=describe(i);
+      const cell=h("button",{type:"button",class:"ci-tile level-"+level,"aria-label":label,title:label,tabindex:-1,
+        onfocus:()=>showSlot(i),onclick:()=>showSlot(i),
+        onpointerenter:()=>{readout.textContent=label;},
+        onkeydown:e=>{
+          const next={ArrowUp:i-24,ArrowDown:i+24,ArrowLeft:i-1,ArrowRight:i+1,Home:i-j,End:i-j+23}[e.key];
+          if(next===undefined)return;
+          e.preventDefault();cells[next]?.focus();
+        }});
+      cells.push(cell);grid.append(cell);
+    }
+  });
+  grid.onpointerleave=()=>{readout.textContent=describe(cells.findIndex(el=>el.tabIndex===0));};
+  showSlot(busiest);
+  const day=d=>new Date(d+"T12:00:00").toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"});
+  const dates=day(data.first_day)+(data.first_day===data.last_day?"":" – "+day(data.last_day));
+  const stat=(n,t)=>h("div",{},h("strong",{},num(n)),h("span",{},t));
+  return h("section",{class:"ci-stats"},
+    h("div",{class:"ci-stats-summary"},stat(data.messages,"Messages"),stat(data.active_days,"Active days"),stat(data.files,"Files sent")),
+    h("div",{class:"ci-stat-date"},dates," · ",data.zone.replaceAll("_"," ")),
+    h("div",{class:"ci-stat-section"},h("h3",{},"When people send messages"),
+      h("div",{class:"ci-heat-scroll"},grid),
+      h("div",{class:"ci-heat-footer"},readout,h("div",{class:"ci-heat-scale","aria-hidden":"true"},"0",
+        [0,1,2,3,4,5].map(n=>h("span",{class:"ci-tile level-"+n})),num(peak)))),
+    h("div",{class:"ci-stat-section"},h("h3",{},"Messages by sender"),
+      data.authors.map(a=>{
+        const name=personLabel(a)||"Unknown sender", pct=100*a.sent/data.messages;
+        return h("div",{class:"ci-stat-author"},
+          h("span",{class:"ci-initials","aria-hidden":"true"},initials(name)),
+          h("div",{class:"ci-author-info"},h("div",{},h("strong",{title:a.address||name},name),
+            h("span",{},num(a.sent),h("small",{}," · "+pct.toLocaleString("en-US",{maximumFractionDigits:1})+"%"))),
+            h("div",{class:"ci-sent-track"},h("div",{style:"width:"+pct+"%"}))));
+      })),
+    h("small",{class:"ci-stats-foot"},"Counts include only indexed messages you can read in this conversation. Files count each time they were sent."));
+}
+
+async function readThread(r,holder){
+  const id=r.communication_id, zone=Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC";
+  const tabs=h("div",{class:"ci-thread-tabs",role:"tablist","aria-label":"Conversation views"});
+  const output=h("section",{class:"ci-history",role:"tabpanel",id:"thread-panel"});
+  const bar=h("div",{class:"ci-thread-bar"},tabs);
+  const pane=holder.closest(".ci-detail");
+  holder.append(bar,output);
+  let view="", generation=0, timer, request;
+  const queries={thread:"",thread_files:""};
+  function align(){
+    if(!pane || !bar.isConnected)return;
+    if(matchMedia("(max-width:1050px)").matches){
+      bar.scrollIntoView({block:"start"});
+    }else{
+      pane.scrollTop+=output.getBoundingClientRect().top-pane.getBoundingClientRect().top-bar.offsetHeight;
+    }
+  }
+  function jump(item){
+    const previous=view;
+    const back=h("button",{type:"button",class:"ci-jump ci-return",onclick:()=>switchView(previous,true)},
+      previous==="thread"?"Back to matches":"Back to files");
+    activate("thread");
+    const ticket=generation;
+    holder.querySelector(".ci-details-head")?.replaceWith(commHeader(item));
+    bar.append(back);
+    threadContext(item,output).catch(e=>{if(ticket===generation&&!aborted(e))output.append(note("Could not open the conversation.","warn"));});
+    align();
+  }
+  function activate(next){
+    bar.querySelector(".ci-return")?.remove();
+    view=next; generation++;
+    clearTimeout(timer);request?.abort();
+    for(const button of tabs.children){
+      const selected=button.dataset.key===next;
+      button.setAttribute("aria-selected",String(selected));
+      button.tabIndex=selected?0:-1;
+      if(selected)output.setAttribute("aria-labelledby",button.id);
+    }
+    output.classList.toggle("ci-analyzing",next==="thread_analytics");
+    output.replaceChildren();
+  }
+  async function switchView(next,reload=false){
+    if(next===view&&!reload && !bar.querySelector(".ci-return")&&!output.querySelector(".note"))return;
+    const initial=!view;
+    activate(next);
+    const ticket=generation;
+    if(!initial)align();
+    if(next==="thread_analytics"){
+      output.append(h("p",{class:"muted",role:"status"},"Counting messages…"));
+      try{
+        const res=await api("/api/conversations?"+new URLSearchParams({view:next,id,zone}));
+        if(ticket!==generation)return;
+        output.replaceChildren(res.results[0]?threadChart(res.results[0]):note("This conversation is no longer available."));
+        align();
+      }catch(e){if(ticket===generation&&!aborted(e))output.replaceChildren(note("Could not load analytics. Open the tab again to retry.","warn"));}
+      return;
+    }
+    const files=next==="thread_files";
+    const input=h("input",{type:"search",value:queries[next],maxlength:300,autocomplete:"off",
+      placeholder:files?"Find a file or sender":"Search this conversation","aria-label":files?"Find a file or sender":"Search this conversation"});
+    const submit=h("button",{type:"submit",class:"btn sm"},"Find");
+    const result=h("div",{class:"ci-thread-results"});
+    const clear=h("button",{class:"btn ghost sm",type:"button",hidden:!input.value,onclick:()=>{
+      input.value="";input.focus();run();
+    }},"Clear");
+    const form=h("form",{class:"ci-thread-query",onsubmit:e=>{e.preventDefault();run();}},
+      h("label",{},icon("search"),input),clear,submit);
+    output.append(form,result);
+    let turn=0;
+    async function run(){
+      clearTimeout(timer);request?.abort();
+      const round=++turn, fresh=()=>round===turn&&ticket===generation&&result.isConnected;
+      if(!fresh())return;
+      const term=input.value.trim();queries[next]=term;clear.hidden=!term;
+      const stage=h("div",{}), state=h("div",{class:"ci-thread-count",role:"status"},"Loading…");
+      result.replaceChildren(stage);
+      if(!files&&!term) {
+        const anchor=holder.querySelector(".ci-details-head");
+        if(anchor?.dataset.id!==id)anchor?.replaceWith(commHeader(r));
+        try{await threadContext(r,stage);}
+        catch(e){if(fresh()&&!aborted(e))stage.replaceChildren(note("Could not load messages. Try refreshing.","warn"));}
+        return;
+      }
+      const list=h("div",{class:"ci-thread",role:"list"}), more=h("button",{type:"button",class:"btn sm",hidden:true},"Load more");
+      stage.append(state,list,more);
+      let offset=0;
+      async function page(){
+        more.disabled=true;
+        const ctl=new AbortController();request=ctl;
+        const query=new URLSearchParams({view:files?next:"thread_search",id,q:term,limit:25,offset});
+        try{
+          const res=await api("/api/conversations?"+query,{signal:AbortSignal.any([ctl.signal,current.ctl.signal])});
+          if(!fresh())return;
+          const unit=files?"message with files":"match",many=files?"messages with files":"matches";
+          state.textContent=res.total?num(res.total)+" "+(res.total===1?unit:many)+" · Newest first":
+            term?"No matches in this conversation.":"No files were sent in the messages you can see.";
+          list.append(...res.results.map(item=>threadPost(item,{term,jump,filesOnly:files})));
+          markThreadDays(list);
+          if(!offset && !term && files)align();
+          offset+=res.results.length;more.hidden=!res.more;
+        }catch(e){if(fresh()&&!aborted(e))state.textContent="Could not load results. Choose Find to retry.";}
+        finally{more.disabled=false;}
+      }
+      more.onclick=page;
+      await page();
+    }
+    input.oninput=()=>{
+      clearTimeout(timer);turn++;request?.abort();clear.hidden=!input.value;
+      queries[next]=input.value;
+      timer=setTimeout(run,320);
+    };
+    await run();
+  }
+  for(const [key,label,glyph] of [["thread","Conversation","bubble"],["thread_files","Files","file"],["thread_analytics","Analytics","chart"]]){
+    const button=h("button",{type:"button",role:"tab",id:"tab-"+key,"data-key":key,"aria-controls":"thread-panel",
+      onclick:()=>switchView(key)},icon(glyph),label);
+    tabs.append(button);
+  }
+  tabKeys(tabs);
+  await switchView("thread");
+}
+
+async function threadContext(r, holder) {
+  const thread=h("div",{class:"ci-thread",role:"list"});
+  const before=h("button",{class:"btn sm",type:"button",hidden:true},"Earlier messages");
+  const after=h("button",{class:"btn sm",type:"button",hidden:true},"Later messages");
+  const state=h("div",{class:"ci-thread-count",role:"status"},"Loading conversation…");
+  holder.append(state,before,thread,after);
+  let first,last;
+  async function load(direction) {
+    const id=direction==="before"?first:direction==="after"?last:r.communication_id;
+    const page=await api("/api/conversations?"+new URLSearchParams({view:"thread",id,direction}));
+    const rows=page.results;
+    if(direction==="around" && !rows.length) {
+      holder.replaceChildren(note("This conversation is no longer available."));return;
+    }
+    state.remove();
+    if(direction==="around" && r.provider==="dialpad"){
+      const selected=rows.find(o=>o.communication_id===r.communication_id);
+      const header=holder.closest(".ci-viewer")?.querySelector(".ci-details-head");
+      if(selected && header?.dataset.id===r.communication_id)header.replaceWith(commHeader(selected));
+    }
+    const nodes=rows.map(item=>threadPost(item,{selected:item.communication_id===r.communication_id}));
+    const retained=thread.firstElementChild;
+    if(direction!=="after"){
+      before.hidden=direction==="around"?rows.filter(x=>x.earlier).length<12:rows.length<25;
+      if(rows.length) first=rows[0].communication_id;
+    }
+    if(direction!=="before"){
+      after.hidden=direction==="around"?rows.filter(x=>!x.earlier && x.communication_id!==id).length<12:rows.length<25;
+      if(rows.length) last=rows.at(-1).communication_id;
+    }
+    if(direction==="before") {
+      thread.prepend(...nodes);
+    } else thread.append(...nodes);
+    markThreadDays(thread);
+    if(direction==="before")retained?.scrollIntoView({block:"center"});
+    if(direction==="around"){
+      const selected=thread.querySelector(".selected"), pane=holder.closest(".ci-detail");
+      if(selected && pane && matchMedia("(max-width:1050px)").matches && selected.getBoundingClientRect().bottom>innerHeight) {
+        selected.scrollIntoView({block:"center"});
+      } else if(selected && pane && selected.getBoundingClientRect().bottom>pane.getBoundingClientRect().bottom) {
+        pane.scrollTop+=selected.getBoundingClientRect().top-pane.getBoundingClientRect().top-pane.clientHeight*.45;
+      }
+    }
+  }
+  for(const [button,direction] of [[before,"before"],[after,"after"]]) {
+    button.onclick=guard(async()=>{button.disabled=true;try{await load(direction);}finally{button.disabled=false;}});
+  }
+  await load("around");
+}
+
+function commLine(r) {
+  const info = commInfo(r);
+  const dial=[info.author,info.audience].filter(Boolean).join(" → ");
+  const named=!!info.d.sender?.name||info.people.some(p=>p.name);
+  const line=r.provider==="dialpad" && info.room && !named;
+  const title = r.provider==="dialpad" ? (line?info.room:dial) :
+    r.provider === "teams" ? info.author : info.heading;
+  return h("span",{class:"ci-row-inner"},
+    h("span",{class:"ci-row-top"},r.provider==="dialpad"?dialpadTag(r):commTag(r.provider),h("time",{datetime:info.time,title:commDate(info.time,true)},commDate(info.time))),
+    h("strong",{class:"ci-row-title"},title),
+    h("span",{class:"ci-row-sub"},r.provider === "email" ? info.author + (info.audience ? " → " + info.audience : "")
+      : r.provider === "fireflies" ? [info.author,info.d.duration_ms?meetingTime(info.d.duration_ms):""].filter(Boolean).join(" · ") : line ? dial : r.provider==="dialpad" && dial.includes(info.room) ? info.type : info.context),
+    ["provider_summary","ai_summary","dialpad_recap"].includes(r.chunk_kind || r.excerpts?.[0]?.chunk_kind) ?
+      h("span",{class:"ci-summary-hit"},"AI summary match") : null,
+    info.excerpt ? h("span",{class:"ci-row-preview"},info.excerpt.slice(0,380)) : null,
+    info.d.files?.length ? h("span",{class:"ci-file-label"},icon("file"),info.d.files[0],
+      info.d.files.length > 1 ? " +" + (info.d.files.length-1) : "") : null);
+}
+function commAddress(person) {
+  const label = personLabel(person);
+  return h("span",{class:"ci-address",title:person.address || label},
+    person.role === "cc" ? "Cc " : "",label,
+    person.name && person.address && person.name !== person.address ? h("small",{},person.address) : null);
+}
+function commMeta(label, ...values) {
+  return h("div",{class:"ci-meta-row"},h("dt",{},label),h("dd",{},...values));
+}
+function commHeader(r) {
+  const {d,people,type,author,room,time,audience} = commInfo(r);
+  const channel = d.room_type === "channel" || r.kind === "channel_message";
+  const meeting = r.provider === "fireflies";
+  const to = meeting ? "Attendees" : r.provider === "teams" && d.room_type !== "oneOnOne" ? "Participants" : "To";
+  const limited = r.provider === "teams" && !channel && r.roster_complete === false;
+  const teamsLink = r.provider === "teams" && /^https:\/\/teams\.microsoft\.com\/l\/message\//.test(d.link || "") ? d.link : "";
+  const chat=["chat_message","channel_message"].includes(r.kind);
+  const head=h("header",{class:"ci-details-head","data-id":r.communication_id},
+    h("div",{class:"ci-row-top"},r.provider==="dialpad"?dialpadTag(r):commTag(r.provider),h("span",{},type,d.reply ? " reply" : "")),
+    h("div",{class:"ci-byline"},h("span",{class:"ci-initials"},initials(author)),
+      h("div",{},h("strong",{},author),h("time",{datetime:time},commDate(time,true)))),
+    h("dl",{class:"ci-meta"},
+      d.sender?.address && d.sender?.name ? commMeta(meeting ? "Host" : "From",d.sender.address) : null,
+      channel ? commMeta("Channel",room || "Channel name unavailable") :
+        room ? commMeta(r.provider === "teams" ? "Chat" : "Line",room) : null,
+      !channel ? commMeta(to,
+        people.length ? people.slice(0,4).map(commAddress) : "Unavailable",
+        people.length > 4 ? h("details",{},h("summary",{},"Show " + (people.length-4) + " more"),people.slice(4).map(commAddress)) : null,
+        limited ? h("span",{class:"muted small"},"Some participants could not be verified.") : null) : null),
+    h("div",{class:"ci-actions"},safeLink(teamsLink,"Open in Teams"),
+      r.provider === "teams" && r.room_id ? h("a",{class:"btn sm",href:commLink("teams",{room:r.room_id})},
+        icon("bubble"),channel ? "View channel" : "View chat") : null,
+      r.communication_id ? h("button",{class:"btn ghost sm",type:"button",onclick:guard(async()=>{
+        await navigator.clipboard.writeText(r.communication_id); toast("Communication ID copied");
+      })},icon("copy"),"Copy ID") : null),
+    null);
+  if(meeting){
+    const byline=head.querySelector(".ci-byline");
+    byline.replaceWith(h("h2",{class:"ci-meeting-title"},r.title||"Meeting"),
+      h("div",{class:"ci-meeting-meta"},h("time",{},commDate(time,true)),
+        d.duration_ms?h("span",{},icon("clock"),meetingTime(d.duration_ms)):null,h("span",{},"Host · "+author)));
+    head.append(h("details",{class:"ci-meeting-info"},h("summary",{},"Meeting details"),
+      head.querySelector(".ci-meta"),head.querySelector(".ci-actions")));
+  }
+  if(chat){
+    const context=channel?room:[room,audience?"To "+audience:""].filter(Boolean).join(" · ");
+    const byline=head.querySelector(".ci-byline"),meta=head.querySelector(".ci-meta");
+    const actions=head.querySelector(".ci-actions");
+    const disclosure=h("details",{class:"ci-thread-details"},h("summary",{},"Details"),meta,actions);
+    if(context)byline.lastElementChild.append(h("div",{class:"ci-context-line",title:context},
+      channel?h("span",{},"Posted to"):null,channel?" ":"",context));
+    head.append(disclosure);
+  }
+  return head;
+}
+
+async function commFiles(r,box) {
+  const names=r.details?.files||[], transcript=["call","meeting"].includes(r.kind);
+  const title=transcript?"Stored transcript":"Attachments";
+  box.className="ci-files";
+  box.replaceChildren(h("strong",{},title),h("small",{},"Checking private storage…"));
+  try{
+    const found=Array.isArray(r.attachments)?r:await api("/api/conversations?view=files&id="+encodeURIComponent(r.communication_id));
+    const items=found.attachments||[],saved=items.filter(x=>x.file_id);
+    const pending=names.filter(n=>!saved.some(x=>x.name===n));
+    const nodes= pending.map(name=>{
+      const failure=items.find(f=>f.name===name)?.failure;
+      return h("div",{},name,h("small",{},failure==="too_large"?" · Over the 30 MB limit":
+        failure && !failure.endsWith("_429")?" · Original unavailable":" · Waiting for a copy"));
+    });
+    if(transcript&&!saved.length) {box.remove();return;}
+    const files=saved.length?filesBlock(r.communication_id,{attachments:saved},null,!transcript):null;
+    if(transcript)box.replaceChildren(h("details",{},h("summary",{},"Stored transcript · Preview or download"),files));
+    else box.replaceChildren(...nodes,...(files?[files]:[]));
+  } catch { box.replaceChildren(h("small",{},"Could not check the stored files.")); }
+}
+async function commRead(r, holder) {
+  if (r.provider === "email") return showMessage(r.communication_id,holder);
+  holder.replaceChildren(commHeader(r));
+  if(!r.sourceRisk && r.communication_id && ["call","meeting"].includes(r.kind)){
+    const attachments=h("div",{});
+    holder.firstChild.append(attachments);
+    void commFiles(r,attachments);
+  }
+  if (r.provider==="fireflies" && !r.sourceRisk && r.communication_id) return readMeeting(r,holder);
+  if (r.chunk_kind==="ai_summary") holder.append(h("section",{class:"ci-recap"},h("h3",{},"AI summary match"),h("p",{},r.excerpt)));
+  if (r.communication_id && !r.sourceRisk) {
+    if (r.provider==="dialpad" && r.kind==="call") return readCall(r,holder);
+    if (["dialpad","teams"].includes(r.provider)) return readThread(r,holder);
+  }
+  holder.append(h("div",{class:"ci-body"},h("h2",{},r.subject || "Project risk"),h("p",{},commInfo(r).excerpt)));
+}
+
+// Email and conversation results have different scoring scales. Keep provider
+// order for searches and merge by the original timestamp for recent activity.
+function commFeed(source, q, extra={}, signal) {
+  const streams = (source === "all" && !extra.id ? ["email",""] : [source === "all" ? "" : source])
+    .map(key=>({key,rows:[],offset:0,more:true}));
+  let turn = 0, riskCount = null;
+  async function fill(s) {
+    const params = new URLSearchParams({source:s.key, q, offset:String(s.offset),limit:"20",...extra});
+    const page = await api("/api/conversations?"+params,signal ? {signal} : {});
+    riskCount = page.recent_count ?? riskCount;
+    const rows = page.results || (page.items || []).map(x=>({...x,provider:"risks",sourceRisk:true}));
+    s.rows.push(...rows); s.offset += rows.length;
+    s.more = !extra.id && s.key !== "risks" && (s.key === "email" ? !q && !!page.has_more && s.offset<=5000 : rows.length === 20);
+  }
+  return async (count = 20) => {
+    const out = [];
+    while (out.length < count) {
+      await Promise.all(streams.filter(s=>s.more && !s.rows.length).map(fill));
+      const active = streams.filter(s=>s.rows.length);
+      if (!active.length) break;
+      const next = q ? active[turn++ % active.length] : active.sort((a,b)=>
+        Date.parse(commInfo(b.rows[0]).time) - Date.parse(commInfo(a.rows[0]).time))[0];
+      out.push(next.rows.shift());
+    }
+    return {results:out,more:streams.some(s=>s.more || s.rows.length),riskCount};
+  };
+}
+async function conversationsPage() {
+  const p = pageParams(), requested = p.get("source");
+  const searching = location.pathname === "/search";
+  const link = searching ? intelligenceSearch : commLink;
+  const limited = !searching && requested === "risks";
+  const source = limited || SOURCE_FILTERS.includes(requested) ? requested : "all";
+  const q = p.get("q") || "", room = source === "teams" && p.get("room");
+  const kind = source==="dialpad" && ["call","chat_message"].includes(p.get("kind")) ? p.get("kind") : "";
+  const files = ["teams","dialpad"].includes(source) && p.get("files") === "1";
+  const focus = p.get("open"), id = p.get("id");
+  if(id && source==="email"){
+    const reader=h("div",{class:"card reader"});
+    show(pageHead("Email","",h("a",{class:"btn",href:link("email")},"All email")),reader);
+    await showMessage(id,reader);return;
+  }
+  const sourceBar = limited ? null : sourceFilters(source, key=>link(key,{q}));
+  const input = h("input",{type:"search",value:q,"aria-label":"Search communications",autocomplete:"off",
+    placeholder:source==="teams" ? "Messages, names, chats or filenames" : source==="dialpad" ? (kind==="call"?"Search call transcripts":kind?"Search texts":"Search calls and texts") : "Search by meaning or keyword"});
+  const go = ev=>{
+    ev.preventDefault();
+    const term = input.value.trim();
+    const byID = source!=="email" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(term);
+    navigate(link(source,{q:byID?"":term,id:byID?term.toLowerCase():"",room,kind,files:files?"1":""}));
+  };
+  const toolbar = h("form",{class:"ci-search",onsubmit:go},
+    h("label",{},icon("search"),input),
+    h("button",{type:"submit",class:"btn primary"},"Search"),
+    (source==="teams" || (source==="dialpad" && kind!=="call")) ? h("a",{class:"btn"+(files?" is-filtered":""),href:link(source,{q,room,kind,files:files?"":"1"}),
+      "aria-pressed":String(files)}, icon("file"),"With attachments") : null,
+    source==="email" && isConsole() ? h("a",{class:"btn",href:searchUrl(q)}, "Advanced email search") : null);
+  if(source==="dialpad") toolbar.append(h("nav",{class:"ci-kind","aria-label":"Dialpad type"},
+    [["","All"],["call","Calls","phone"],["chat_message","Texts","bubble"]].map(([value,title,glyph])=>
+      h("a",{href:link("dialpad",{q,kind:value}),"aria-current":kind===value?"page":null},glyph?icon(glyph):null,title))));
+  const feed = commFeed(source,q,{...(kind?{kind}:{}),...(room?{room}:{}),...(id?{id}:{}),...(files?{files:"1"}:{})});
+  const rows = h("div",{class:"ci-rows"}), total = h("span",{"aria-live":"polite"},"Loading…");
+  const viewer = h("div",{class:"ci-viewer"}), back = h("button",{class:"btn sm ci-back",type:"button"},"Back to results");
+  const next = h("button",{type:"button",class:"btn ci-next",hidden:true},"Load more");
+  const pane = h("section",{class:"ci-detail","aria-label":"Reading pane"},back,viewer);
+  const layout = h("div",{class:"ci-workspace"},h("section",{class:"ci-list","aria-label":"Results"},
+    h("div",{class:"ci-list-head"},q ? "Best matches" : "Most recent",total),rows,next),pane);
+  const zone = new Intl.DateTimeFormat("en-US",{timeZoneName:"long"}).formatToParts(new Date()).find(x=>x.type==="timeZoneName")?.value;
+  const heading = limited ? pageHead("Limited risk access","Your grants determine which risk fields you can see.",
+      h("a",{class:"btn",href:"/risks"},"All risks")) :
+    searching ? pageHead("Search","Find messages, call transcripts, meeting notes and summaries by keyword or meaning.") :
+    pageHead("Communications",zone || "Local time",
+      h("button",{class:"btn",type:"button",onclick:route},icon("refresh"),"Refresh"));
+  if (searching && !q && !id && !room) {
+    show(heading,sourceBar,toolbar,card({},emptyState("Search "+(source==="all"?"all sources":sourceTitle(source)),
+      "Try a project name, a filename or a question like “Who asked for extra work before approval?”","search")));
+    input.focus({preventScroll:true});
+    return;
+  }
+  show(heading,sourceBar,limited ? null : toolbar,
+    room || id ? h("div",{class:"ci-context"},room ? "Viewing one Teams conversation" : "Viewing one message",
+      h("a",{href:link(source)},"Clear filter")) : null,
+    files ? h("p",{class:"muted small"},"Includes attached filenames. Pasted links and file contents are excluded.") : null,
+    layout);
+  let selected = null, shown = 0;
+  back.onclick=()=>{ layout.classList.remove("is-reading"); selected?.focus(); };
+  function select(r,button,explicit) {
+    selected?.removeAttribute("aria-current"); selected=button;
+    selected.setAttribute("aria-current","true");
+    if (explicit) layout.classList.add("is-reading");
+    const area = h("article",{});
+    viewer.replaceChildren(area); pane.scrollTop = 0;
+    if (explicit && matchMedia("(max-width: 1050px)").matches) {
+      pane.scrollIntoView({block:"start"}); back.focus({preventScroll:true});
+    }
+    commRead(r,area).catch(err=>{if (!aborted(err)) area.replaceChildren(note("Could not load this message. Refresh and try again."));});
+  }
+  async function load() {
+    next.disabled = true;
+    const page = await feed();
+    for (const r of page.results) {
+      const button = h("button",{type:"button",class:"ci-row",onclick:()=>select(r,button,true)},commLine(r));
+      rows.append(button); shown++;
+      if (focus === r.communication_id || (!selected && !focus)) select(r,button,!!id || !!focus);
+    }
+    if (!selected && rows.firstChild) rows.firstChild.click();
+    if (!shown) {
+      const why = page.riskCount ? num(page.riskCount)+" recent risks. Your access is limited to counts." :
+        q ? "Try other words or select a different source." : "No results are available with your current access.";
+      layout.replaceChildren(emptyState("No communications found",why,"inbox")); return;
+    }
+    total.textContent = num(shown) + " shown";
+    next.hidden = !page.more; next.disabled=false;
+  }
+  next.onclick = guard(load);
+  await load();
+}
+
+
+
+function policySet(policies,id) {
+  const own=policies.find(p=>p.policy_key==="person:"+id);
+  return own?[own]:policies.filter(p=>p.policy_key.startsWith("group:")&&p.members.includes(id));
+}
+function accessDirectory(acc,inventory,limits,direct,risk,choose) {
+  const people=new Map((acc?.people||[]).map(p=>[p.id,p]));
+  const catalog=["email","teams","dialpad","fireflies"];
+  const grantLabels={own:"Own",all:"All",account:"Selected",among:"Among",any:"Involving",thread:"One thread",risks:"Risks",signals:"Signals"};
+  const ruleText=g=>[sourceTitle(g.source),grantLabels[g.mode],...(g.values||[]).map(v=>{
+    const s=inventory.scopes.find(x=>x.id===v);
+    return s ? s.display_label+" · "+s.native_scope_id : v;
+  })].join(" · ");
+  for(const p of [...inventory.policies,...inventory.mcp_policies]) for(const id of p.members){
+    if(!people.has(id))people.set(id,{id,roles:{},name:p.policy_key.startsWith("person:")?p.name:"Group member"});
+    if(!people.get(id).type && p.policy_key.startsWith("person:"))people.get(id).name=p.name;
+  }
+  for(const g of direct)if(!people.has(g.principal_id))
+    people.set(g.principal_id,{id:g.principal_id,name:g.address||"Direct reader",upn:g.address,roles:{}});
+  const records=Array.from(people.values(),p=>{
+    const roles=p.roles, rules=policySet(inventory.policies,p.id), mcp=policySet(inventory.mcp_policies,p.id);
+    const controlled=inventory.managed.includes(p.id), limited=inventory.managed_mcp.includes(p.id);
+    const exception=limits.filter(l=>l.reader_address===p.upn);
+    const directAccess=direct.some(g=>g.principal_id===p.id&&new Date(g.valid_from)<=new Date());
+    const riskOnly=roles.risks&&!roles.own&&!roles.viewer&&!roles.console&&!roles.search;
+    let grants=rules.flatMap(x=>x.grants);
+    const roleNames=ACCESS.filter(([k])=>roles[k]).map(x=>x[2]);
+    if(directAccess)roleNames.push("Direct grant");
+    const unknown=!acc;
+    if(!controlled&&!roles.scoped) {
+      const mode=riskOnly?"risks":roles.search||directAccess?"all":roles.own?"own":null;
+      if(mode)grants=[{source:"email",mode}];
+    }
+    const inactive=controlled&&!unknown&&!(roles.own||roles.search||roles.scoped||roles.risks);
+    const effective=inactive?[]:grants;
+    const rows=catalog.map(source=>{
+      const matched=effective.filter(x=>x.source===source);
+      if(!matched.length)return unknown&&!controlled?"Unverified":"None";
+      if(riskOnly)return "Risks";
+      if(matched.some(g=>g.mode==="all"))return "All";
+      return Array.from(new Set(matched.map(g=>grantLabels[g.mode]))).join(" + ");
+    });
+    const tools=[...new Set(mcp.filter(g=>g.grants.some(r=>effective.some(v=>v.source===r.source))).flatMap(m=>m.tools))];
+    const mcpStatus=limited?(tools.length?tools.length+(tools.length===1?" tool":" tools"):"Blocked"):effective.length?"Reader scope":unknown?"Unverified":"No data";
+    return {p,rows,exception,mcp,controlled,limited,rules,grants,tools,inactive,riskOnly,mcpStatus,roleNames,
+      text:[p.name,p.upn,p.id,...roleNames,...grants.map(ruleText),...rules.map(g=>g.name),...mcp.map(g=>g.name),...tools].join(" ").toLowerCase()};
+  });
+  const input=h("input",{type:"search","aria-label":"Search people",placeholder:"Name, email, group or mailbox"});
+  const filter=h("select",{"aria-label":"Filter access"},[["","Everyone"],["admin","Console admins"],["limited","MCP limits"],["blocked","No data"],["group","Inherited rules"],...catalog.map(x=>[x,sourceTitle(x)])].map(([v,t])=>h("option",{value:v},t)));
+  const count=h("span",{class:"muted small"}),results=h("div",{class:"ci-access-results"}),detail=h("div",{class:"ci-person-detail",hidden:true});
+  const button=(label,onclick,primary=false)=>h("button",{type:"button",class:"btn sm"+(primary?" primary":""),onclick},label);
+  function inspect(r) {
+    const {p,rules,mcp,grants,tools}=r;
+    const title=p.name||p.upn||"Unknown account";
+    const editable=acc && p.type==="User";
+    const permissions=(groups,isMcp)=>groups.map(g=>h("div",{class:"ci-rule-summary"},
+      h("strong",{},g.policy_key.startsWith("group:")?"Group · "+g.name:"Personal rules"),
+      ...(g.grants.length?g.grants.map(grant=>h("div",{},ruleText(grant))):[h("div",{},"No data")]),
+      isMcp?h("small",{},g.tools.length?g.tools.map(t=>inventory.tools[t]||t).join(" · "):"All tools blocked"):null));
+    detail.replaceChildren(card({title,sub:p.upn||p.id,actions:button("Close",()=>{detail.hidden=true;})},
+      h("div",{class:"ci-access-grid"},
+        h("div",{},h("h3",{},"App roles"),h("p",{},r.roleNames.join(" · ")||(acc?"No direct role":"Connect to verify roles")),
+          acc&&p.type?button("Manage roles",()=>choose("roles",p.id)):null,
+          h("p",{},h("a",{href:"/activity?person="+encodeURIComponent(p.id)},"View activity"))),
+        h("div",{},h("h3",{},"Communication access"),
+          r.controlled?permissions(rules,false):grants.map(g=>h("p",{},ruleText(g))),
+          !grants.length?h("p",{},acc?"No active source grants":"Connect to verify legacy access"):null,
+          r.inactive?note("Saved rules need an app reading role.","warn"):null,
+          r.riskOnly?note("Risk summaries only. Fields shown include "+(risk.risk_fields.find(f=>f.reader_address===p.upn)?.fields.join(", ")||"counts only")):null,
+          r.exception.map(l=>h("p",{},"Email limit · "+nice(l.kind)+" · "+l.value)),
+          editable?button("Edit source rules",()=>choose("rules",p.id),true):null),
+        h("div",{},h("h3",{},"MCP limits"),
+          r.limited?[permissions(mcp,true),h("p",{},tools.length?"Tools can only read matching reader grants.":"No matching tools.")]:
+            h("p",{},"Uses the reader’s permissions and role restrictions."),
+          editable?button("Edit MCP limits",()=>choose("mcp",p.id)):null))));
+    detail.hidden=false;detail.scrollIntoView({block:"nearest"});
+  }
+  function paint(){
+    detail.hidden=true;
+    const rows=records.filter(r=>r.text.includes(input.value.trim().toLowerCase())&&
+      (!filter.value||(filter.value==="admin"?r.p.roles.console:filter.value==="limited"?r.limited:
+       filter.value==="blocked"?r.rows.every(v=>v==="None"):filter.value==="group"?r.rules.some(g=>g.policy_key.startsWith("group:")):
+       !["None","Unverified"].includes(r.rows[catalog.indexOf(filter.value)]))));
+    count.textContent=rows.length+" of "+records.length+" accounts";
+    results.replaceChildren(table([
+      ["Person",r=>h("div",{class:"ci-person-name"},h("strong",{},r.p.name||"Unnamed"),h("small",{},r.p.upn||r.p.type||r.p.id))],
+      ["Roles",r=>h("div",{class:"ci-person-name"},r.roleNames.join(", ")||(acc?"None":"Connect to verify"),
+        r.controlled?h("small",{},r.rules.map(g=>g.policy_key.startsWith("group:")?g.name:"Personal").join(", ")||"Managed"):null)],
+      ...catalog.map((c,i)=>[sourceTitle(c),r=>h("span",{title:r.grants.filter(g=>g.source===c).map(ruleText).join(" / ")},
+        r.rows[i]==="None"?h("span",{class:"muted"},"None"):badge(r.rows[i],r.rows[i]==="All"?"good":"info"),
+        !i&&r.exception.length?h("small",{class:"ci-exception"},r.exception.length+" email limits"):null)]),
+      ["MCP",r=>r.limited?badge(r.mcpStatus,r.tools.length?"info":"warn"):r.mcpStatus],
+      ["",r=>button("Manage",()=>inspect(r))]
+    ],rows,null,emptyState("No matching people","Try another name or filter.","users")));
+  }
+  input.oninput=paint;filter.onchange=paint; paint();
+  return h("div",{},card({flush:true,title:"Access overview",sub:acc?
+      "Direct Microsoft assignments and saved rules. Select Manage to see accounts, conversations, group rules and tools. Source exclusions and reader limits still apply.":
+      "Saved policies and direct grants. Connect to Microsoft to include current roles and verify who can sign in."},
+    h("div",{class:"toolbar ci-directory-search"},searchBox(input),filter,count),results),detail);
 }
 
 async function peoplePage() {
-  const [limits, profiles, risk, direct] = await Promise.all([api("/api/reader-limits").then(d => d.reader_limits), peoplePanel(),
-    api("/api/risk-fields"), api("/api/direct-grants").then(d => d.direct_grants)]);
-  let access, acc = null;
-  if (!graphToken()) {
-    access = card({ title: "Access", sub: "Who may use the console, AI search and email links." },
-      graphNote ? note(`Microsoft Entra did not connect: ${graphNote}`, "warn") : null,
-      h("p", { class: "muted", style: "margin:0 0 16px" }, "Viewing and changing access happens in Microsoft Entra as you. Connect once per browser tab; it lasts about an hour."),
-      h("button", { class: "btn primary", onclick: () => signIn(false, "graph") }, icon("users"), "Connect to Microsoft Entra"));
-  } else {
-    try { acc = await loadAccess(); access = accessCard(acc, limits); }
-    catch (e) {
-      if (aborted(e)) throw e;
-      access = card({ title: "Access" }, note(e.message, "warn"),
-        h("button", { class: "btn", style: "margin-top:12px", onclick: () => signIn(false, "graph") }, icon("refresh"), "Connect Again"));
-    }
+  const [limits,risk,direct,inventory]=await Promise.all([api("/api/reader-limits").then(d=>d.reader_limits),
+    api("/api/risk-fields"),api("/api/direct-grants").then(d=>d.direct_grants),api("/api/reader-policies")]);
+  let acc=null,problem=graphNote;
+  if(graphToken())try{acc=await loadAccess();}catch(e){if(aborted(e))throw e;problem=e.message;}
+  const tabs=h("div",{class:"ci-access-tabs","aria-label":"Manage access"}),body=h("div",{});
+  const views={overview:"People",roles:"App roles",rules:"Source rules",mcp:"MCP limits",groups:"Groups",limits:"Limits & risk fields",profiles:"Person checks"};
+  const connect=()=>h("button",{class:"btn primary",onclick:()=>signIn(false,"graph")},icon("users"),"Connect to Microsoft Entra");
+  const groupList=()=>card({title:"Reader groups",sub:"Group membership and the chats a group can read are managed separately.",flush:true,
+    actions:acc?[h("button",{class:"btn sm",onclick:()=>choose("rules","group:")},"New reader group"),
+      h("button",{class:"btn sm",onclick:()=>choose("mcp","group:")},"New MCP group")]:null},
+    table([["Group",g=>g.name],["Applies to",g=>g.tools?"MCP":"Readers"],["Members",g=>h("details",{},h("summary",{},String(g.members.length)+" people"),
+        g.members.map(id=>h("div",{},acc?.people.find(p=>p.id===id)?.name||id)))],
+      ["Rules",g=>g.grants.map(r=>sourceTitle(r.source)+" · "+nice(r.mode)).join(", ")||"None"],
+      ["",g=>acc?h("button",{class:"btn sm",onclick:()=>choose(g.tools?"mcp":"rules",g.policy_key)},"Manage"):null]],
+      [...inventory.policies,...inventory.mcp_policies].filter(g=>g.policy_key.startsWith("group:")),null,
+      emptyState("No reader groups","Create a group to manage multiple people together.","users")));
+  function choose(view,id=""){
+    for(const b of tabs.children)b.setAttribute("aria-pressed",String(b.dataset.key===view));
+    let panel;
+    if(view==="overview") panel=accessDirectory(acc,inventory,limits,direct,risk,choose);
+    else if(view==="groups") panel=groupList();
+    else if(view==="limits")panel=h("div",{},readerLimitsCard(limits),riskFieldsCard(risk,acc),directGrantsCard(direct));
+    else if(view==="profiles"){panel=h("div",{},"Loading…");peoplePanel().then(x=>panel.replaceChildren(x)).catch(()=>{panel.textContent="Could not load profiles.";});}
+    else if(!acc)panel=card({title:"Connect to manage access"},connect());
+    else if(view==="roles")panel=accessCard(acc,limits,id);
+    else panel=permissionCard(acc,inventory,view==="mcp",id);
+    body.replaceChildren(panel);
+    if(id)tabs.scrollIntoView({block:"nearest"});
   }
-  show(pageHead("People", "Access, reader limits and person checks in one place."), access, directGrantsCard(direct), riskFieldsCard(risk, acc), readerLimitsCard(limits), profiles);
+  for(const [key,label] of Object.entries(views))tabs.append(h("button",{"data-key":key,onclick:()=>choose(key)},label));
+  show(pageHead("People & access","Check what each person can read and what their AI tools can use.",acc?
+    h("button",{class:"btn primary",onclick:()=>choose("roles","add")},icon("plus"),"Add person"):connect()),
+    problem?note(problem,"warn"):null,tabs,body);
+  choose("overview");
 }
-
 // ---------- activity (/activity) -------------------------------------------------
 // Console admins only (Matthew, 2026-12-17): every time anyone searched, listed or opened
 // mail, from an AI tool, the console or a link. What was asked (search words and filters)
 // is kept for a limited time; who, when and what came back are kept.
 
-const ACTIVITY_TEXT = { search: "Searched", list_email: "Listed emails", list_email_processed: "Listed newly processed emails",
+const ACTIVITY_TEXT = {
+  search_conversations:"Searched or listed communications",read_conversation:"Read a conversation",
+  activity_records:"Reviewed activity results",read_transcript:"Opened a transcript",read_meeting:"Opened a meeting",
+  export_transcript:"Exported a transcript",summarize_call:"Generated a call summary",
+  thread_analytics:"Viewed conversation analytics",search_thread:"Searched within a conversation",
+  browse_thread_files:"Browsed conversation files",list_conversation_files:"Checked stored files",conversation_risks:"Viewed communication risks",
+  list_project_signals:"Read project signals",shared_reports:"Viewed reports",shared_review:"Reviewed labels",
+  shared_files:"Browsed files",shared_actionable:"Viewed action items",shared_knowledge:"Browsed knowledge",shared_risks:"Reviewed risks",
+  mcp_denied:"MCP access denied",search: "Searched", list_email: "Listed emails", list_email_processed: "Listed newly processed emails",
   get_email: "Opened an email", get_thread: "Read a conversation", get_attachment: "Opened a file",
   get_attachment_text: "Read a file's text", get_file_links: "Got email and file links", get_download_links: "Got download links",
   file_link_download: "Downloaded through a link", list_files: "Listed files", file_folders: "Listed file folders",
   knowledge_find: "Looked up knowledge", knowledge_profile: "Opened a knowledge entry", knowledge_graph: "Opened the knowledge map",
   mcp_email_stats: "Counted emails", list_actionable: "Listed action items and risks", risk_overview: "Viewed the risk overview",
   report_preview: "Previewed a report", report_export: "Exported a report" };
-const ACTIVITY_SOURCES = [["", "Anywhere"], ["mcp", "AI Tools"], ["console", "Console"], ["link", "Download Links"], ["unknown", "Not Recorded"]];
-const SOURCE_BADGE = { mcp: ["AI Tool", "info"], console: ["Console", ""], link: ["Download Link", "warn"] };
+const ACTIVITY_SOURCES = [["", "Anywhere"], ["mcp", "AI tools"], ["console", "Console"], ["link", "Download links"], ["unknown", "Not recorded"]];
+const SOURCE_BADGE = { mcp: ["AI tool", "info"], console: ["Console", ""], link: ["Download link", "warn"] };
 const ASKED_WORDS = ["query", "q", "search"];
 const activityText = a => ACTIVITY_TEXT[a] || nice(a);
 const personText = e => e.address || `Unknown (${String(e.actor_id).slice(0, 8)}…)`;
@@ -1357,13 +2807,13 @@ async function activityPage() {
   const p = pageParams();
   const query = offset => {
     const q = new URLSearchParams({ limit: 50, offset });
-    for (const k of ["person", "source", "action", "from", "to", "q"]) if (p.get(k)) q.set(k, p.get(k));
+    for (const k of ["person", "source", "provider", "action", "from", "to", "q"]) if (p.get(k)) q.set(k, p.get(k));
     return api("/api/activity?" + q);
   };
   const d = await query(0);
-  const head = pageHead("Activity", "Every time someone searched, listed or opened mail: from an AI tool, the console or a link. Console admins only.");
+  const head = pageHead("Activity", "See who searched, opened, summarized or downloaded communications across all sources.");
   if (!d.ready) {
-    show(head, card({}, emptyState("Not Turned On Yet", "The database needs migration 0044 (make azure-migrate) before the activity log can be read here.", "shield")));
+    show(head, card({}, emptyState("Not turned on yet", "The database needs migration 0044 (make azure-migrate) before the activity log can be read here.", "shield")));
     return;
   }
   const opt = (v, t, cur) => h("option", { value: v, selected: v === (cur || "") }, t);
@@ -1371,7 +2821,9 @@ async function activityPage() {
     q: h("input", { placeholder: "Words someone searched for", value: p.get("q") || "" }),
     person: h("select", {}, opt("", "Everyone", p.get("person")),
       d.people.map(x => opt(x.actor_id, `${personText(x)} (${num(x.calls)})`, p.get("person")))),
-    source: h("select", {}, ACTIVITY_SOURCES.map(([v, t]) => opt(v, t, p.get("source")))),
+    provider:h("select",{"aria-label":"Communication source"},opt("","All sources",p.get("provider")),
+      ["email","teams","dialpad","fireflies"].map(k=>opt(k,sourceTitle(k),p.get("provider")))),
+    source: h("select", {"aria-label":"Access method"}, ACTIVITY_SOURCES.map(([v, t]) => opt(v, t, p.get("source")))),
     action: h("select", {}, opt("", "Any action", p.get("action")), d.actions.map(a => opt(a, activityText(a), p.get("action")))),
     from: h("input", { type: "date", value: p.get("from") || "", title: "From this day" }),
     to: h("input", { type: "date", value: p.get("to") || "", title: "Through this day" }),
@@ -1384,34 +2836,38 @@ async function activityPage() {
   const columns = [
     ["When", e => h("span", { class: "nowrap" }, dateTime(e.occurred_at))],
     ["Person", e => personText(e)],
-    ["From", e => { const s = SOURCE_BADGE[e.source]; return s ? badge(s[0], s[1]) : h("span", { class: "muted" }, "—"); }],
+    ["Via", e => { const s = SOURCE_BADGE[e.source]; return s ? badge(s[0], s[1]) : h("span", { class: "muted" }, "—"); }],
+    ["Source",e=>e.providers?.length?e.providers.map(k=>sourceTitle(k)).join(", "):h("span",{class:"muted"},"Unspecified")],
     ["Action", e => activityText(e.action)],
     ["Asked", askedCell],
     ["Returned", e => e.found === "false" ? h("span", { class: "muted" }, "Not found")
-      : e.emails ? h("span", { class: "nowrap" }, `${num(e.emails)} email${e.emails === 1 ? "" : "s"}`)
-      : e.returned ? num(e.returned) : h("span", { class: "muted" }, "—")],
+      : e.emails ? h("span", { class: "nowrap" }, `${num(e.emails)} record${e.emails === 1 ? "" : "s"}`)
+      : e.returned || e.total ? num(e.returned || e.total) : h("span", { class: "muted" }, "—")],
   ];
   // Clicking a row lists the emails that call returned, as far as you may read them.
   const open = async (e, tr) => {
     const next = tr.nextElementSibling;
     if (next && next.classList.contains("detail-row")) { next.remove(); return; }
-    if (!e.emails) { toast("This entry returned no emails."); return; }
+    if (!e.emails) { toast("No individual records are available for this entry."); return; }
     const cell = h("td", { colspan: columns.length }, h("span", { class: "muted small" }, "Loading…"));
     tr.after(h("tr", { class: "detail-row" }, cell));
     try {
       const r = await api(`/api/activity/${e.id}`);
-      const hidden = r.returned - r.emails.length;
+      const other=r.conversations||[];
+      const hidden = r.returned - r.emails.length-other.length;
       cell.replaceChildren(
+        ...other.map(m=>h("div",{class:"toolbar"},commTag(m.provider),short(m.received_at),
+          h("a",{href:commLink(m.provider,{id:m.communication_id})},[m.sender,m.room,m.subject].filter(Boolean).join(" · ")||mediumName(m)))),
         ...r.emails.map(m => h("div", { style: "padding:3px 0" },
           h("span", { class: "muted small nowrap" }, short(m.received_at) + "  "),
           h("a", { href: `/read/${m.communication_id}`, target: "_blank", rel: "noopener" }, m.subject || "(no subject)"),
           h("span", { class: "muted small" }, `  ${m.sender || ""} · ${m.mailbox || ""}`))),
         hidden > 0 ? h("div", { class: "muted small", style: "padding-top:4px" },
-          `${num(hidden)} more not shown: other copies of the same email, emails no longer published, or mail your own access does not include${r.returned > r.listed ? " (only the first 100 are looked up)" : ""}.`) : null);
+          `${num(hidden)} more records omitted due to duplicates, publication status or your permissions${r.returned > r.listed ? " (only the first 100 are looked up)" : ""}.`) : "");
     } catch (err) { if (!aborted(err)) cell.replaceChildren(h("span", { class: "status-failed" }, err.message)); }
   };
   const row = e => { const tr = tableRow(columns, e); tr.classList.add("click"); tr.addEventListener("click", ev => { if (!ev.target.closest("a")) open(e, tr); }); return tr; };
-  const el = table(columns, d.events, null, emptyState("Nothing Found", "No activity matches these filters.", "search"));
+  const el = table(columns, d.events, null, emptyState("Nothing found", "No activity matches these filters.", "search"));
   const body = el.querySelector("tbody");
   if (body) body.replaceChildren(...d.events.map(row));
   const kept = d.request_days > 0
@@ -1419,13 +2875,13 @@ async function activityPage() {
     : "What was asked is not being recorded (AUDIT_REQUEST_DAYS is 0). Who, when and what came back are kept.";
   show(head,
     card({}, h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); go(); } },
-      searchBox(f.q), f.person, f.source, f.action, f.from, f.to,
+      searchBox(f.q), f.person, f.provider, f.source, f.action, h("div",{class:"ci-dates"},f.from,f.to),
       h("button", { class: "btn primary", type: "submit" }, "Filter"))),
-    card({ title: "Last 90 Days by Person", flush: true }, table([
+    h("details",{class:"ci-activity-summary"},h("summary",{},"Last 90 days by person"),card({ flush: true }, table([
       ["Person", x => h("a", { href: `/activity?person=${encodeURIComponent(x.actor_id)}` }, personText(x))],
-      ["Calls", x => num(x.calls)], ["Searches", x => num(x.searches)], ["Emails Opened", x => num(x.opened)],
-      ["Last Active", x => h("span", { class: "nowrap" }, dateTime(x.last_at))]], d.people)),
-    card({ title: "Activity", sub: "Newest first. Click a row to see the emails it returned.", flush: true }, el,
+      ["Requests", x => num(x.calls)], ["Searches", x => num(x.searches)], ["Records opened", x => num(x.opened)],
+      ["Last active", x => h("span", { class: "nowrap" }, dateTime(x.last_at))]], d.people))),
+    card({ title: "Activity", sub: "Select an activity to see the returned records you have permission to read.", flush: true }, el,
       body ? loadMore(d.events.length, d.has_more, async offset => { const n = await query(offset); return { rows: n.events, more: n.has_more }; },
         rows => body.append(...rows.map(row))) : null),
     note(kept + " A person shown as Unknown is named after their next sign-in. Agents that share one sign-in (AMP) appear as that account."));
@@ -1438,15 +2894,15 @@ async function unpublishedPage() {
     h("button", { class: s === current ? "on" : "", onclick: () => { navigate(`/unpublished?state=${s}`); } }, s ? nice(s) : "All")));
   const page = offset => api("/api/unpublished?" + new URLSearchParams({ ...(current ? { state: current } : {}), limit: 100, offset }));
   const d = await page(0);
-  show(pageHead("Not Published", "Mail that is stored but not searchable. Metadata only: subjects and bodies are never shown here.",
+  show(pageHead("Unpublished email", "Mail that is stored but not searchable. Metadata only: subjects and bodies are never shown here.",
     h("button", { class: "btn", onclick: guard(async () => { const r = await post("/api/requeue-failed"); toast(`${r.requeued} requeued`); route(); }) },
-      icon("requeue"), "Requeue Failed")),
+      icon("requeue"), "Requeue failed")),
   card({ title: "Messages", sub: d.note, actions: seg, flush: true },
     pagedTable([["Received", r => h("span", { class: "nowrap" }, short(r.occurred_at))], ["Mailbox", r => r.mailbox], ["From", r => r.sender || "—"],
       ["State", r => stateBadge("state", r.processing_state)], ["Reason", r => r.hold_reason_code ? h("span", { class: "mono" }, r.hold_reason_code) : "—"],
       ["Error", r => r.last_error_code ? h("span", { class: "mono status-failed" }, r.last_error_code) : "—"]],
     { rows: d.items, more: d.has_more }, async offset => { const n = await page(offset); return { rows: n.items, more: n.has_more }; },
-    emptyState("Nothing Here", "Every message in this state has been published.", "ok"))),
+    emptyState("Nothing here", "Every message in this state has been published.", "ok"))),
   note("Rejected = restricted or bulk mail. Held = waiting on screening. Fetched = not processed yet. Failed messages can be requeued."));
 }
 
@@ -1520,7 +2976,7 @@ async function renderPreview(id, a, p, setUrl) {
   return null;
 }
 
-function filesBlock(id, m, open) {
+function filesBlock(id, m, open, compact=false) {
   const texts = m.text || [];
   const all = m.attachments || [];
   const list = all.filter(a => a.extraction_status !== "skipped");
@@ -1555,19 +3011,21 @@ function filesBlock(id, m, open) {
       h("div", { class: "file-head" },
         h("div", { class: "file-icon" }, (a.name || "?").split(".").pop().slice(0, 4).toUpperCase()),
         h("div", { class: "file-meta" },
-          h("div", { class: "file-name" }, a.name || "(unnamed)"),
+          compact && a.file_id ? h("button",{class:"ci-file-preview",type:"button",onclick:preview,
+            "aria-label":"Preview "+a.name},a.name) : h("div", { class: "file-name" }, a.name || "(unnamed)"),
           h("div", { class: "muted small" }, `${a.content_type || "unknown type"} · ${kb(a.size_bytes)}${a.is_inline ? " · inline" : ""}`)),
         h("div", { class: "file-actions" },
           a.file_id ? h("button", { class: "btn sm", onclick: preview }, "Preview") : null,
           a.file_id ? h("button", { class: "btn sm", onclick: download }, icon("download"), "Download") : null,
-          t ? h("button", { class: "btn sm", onclick: showText }, icon("text"), "Extracted Text") : null)),
-      h("div", { class: "badges" }, badge(`Text ${nice(a.extraction_status).toLowerCase()}`, a.extraction_status === "extracted" ? "good" : ""),
+          t ? h("button", { class: "btn sm", onclick: showText }, icon("text"), "Extracted text") : null)),
+      compact?null:h("div", { class: "badges" }, !a.extraction_status?null:badge(`Text ${nice(a.extraction_status).toLowerCase()}`, a.extraction_status === "extracted" ? "good" : ""),
         a.file_id ? badge("Original stored", "good") : badge("Original not stored")),
       viewer);
     // Opened from the Files page: show this file's preview straight away.
     if (open && a.file_id === open) { setTimeout(() => { preview(); box.scrollIntoView({ block: "start" }); }, 0); }
     return box;
-  }), hiddenNote, note("Files are not malware-scanned yet. Previews open inside this page; downloads open on your computer, so treat unexpected files with care.", "warn"));
+  }), hiddenNote, compact ? h("small",{},"Files haven’t been scanned for malware. Open only files you trust.") :
+    note("Files have not been scanned for malware. Previews open inside this page. Download only files you trust.", "warn"));
 }
 
 // ---------- lab --------------------------------------------------------------
@@ -1614,7 +3072,7 @@ async function labPage() {
   const pickList = h("div", { class: "pick-list" });
   const out = h("div", { class: "lab-out" }, h("div", { class: "lab-empty" },
     h("div", { class: "i-wrap" }, icon("lab")),
-    h("div", { class: "lab-empty-title" }, "Run an Email Through the Pipeline"),
+    h("div", { class: "lab-empty-title" }, "Run an email through the pipeline"),
     h("p", { class: "muted", style: "margin:6px 0 0" }, "Screening → classification → policy → routing. Nothing is stored. Each run calls Azure OpenAI once.")));
   const history = h("div", { class: "history" });
   const runBtn = h("button", { class: "btn primary lg block" }, icon("play"), "Run");
@@ -1673,7 +3131,7 @@ async function labPage() {
   }
 
   const writePane = h("div", { style: "display:flex;flex-direction:column;gap:14px" },
-    h("div", {}, h("div", { class: "section-title" }, "Try a Sample"),
+    h("div", {}, h("div", { class: "section-title" }, "Try a sample"),
       h("div", { class: "samples" }, SAMPLES.map(s => h("button", { class: "sample", type: "button", onclick: () => sample(s) }, s.name)))),
     h("div", { class: "grid2" }, field("From", f.sender), field("To", f.to)),
     field("Cc", f.cc), field("Subject", f.subject), field("Body", f.body), count);
@@ -1684,18 +3142,18 @@ async function labPage() {
   function setMode(v) {
     mode.value = v;
     writePane.hidden = v !== "write"; storedPane.hidden = v !== "stored";
-    tabs.replaceChildren(...[["write", "Write an Email"], ["stored", "Re-Run a Stored Email"]].map(([k, t]) =>
+    tabs.replaceChildren(...[["write", "Write an email"], ["stored", "Re-run a stored email"]].map(([k, t]) =>
       h("button", { class: k === v ? "on" : "", type: "button", onclick: () => setMode(k) }, t)));
     if (v === "stored" && !pickList.childElementCount) pick();
   }
   setMode(mode.value);
 
   show(
-    pageHead("Communication Lab", "See exactly how one email would be screened, labelled and routed, and who it would reach.", history),
+    pageHead("Communication lab", "See exactly how one email would be screened, labelled and routed, and who it would reach.", history),
     h("div", { class: "lab" },
       h("div", { class: "card lab-in" }, h("div", { class: "card-body" }, tabs, writePane, storedPane,
         h("div", { style: "border-top:1px solid var(--line);padding-top:14px" },
-          field("Route For", person, "(whose action items?)"),
+          field("Route for", person, "(whose action items?)"),
           h("div", { class: "muted small", style: "margin-top:6px" }, "Chuck's action items come only from chuckc@finishesetc.net. Separate several addresses for one person with commas.")),
         runBtn, h("div", { class: "muted small", style: "text-align:center" }, "Ctrl/⌘ + Enter runs it."))),
       out));
@@ -1711,16 +3169,16 @@ function verdict(r) {
   if (route.disposition === "restricted") return { tone: "bad", icon: "ban", title: "Restricted", text: "Never embedded, searched or shown to anyone." };
   if (route.disposition === "held") return { tone: "warn", icon: "pause", title: "Held", text: "Not published until screening completes." };
   if (r.prefilter) return { tone: "muted", icon: "hidden", title: "Skipped: Bulk or Automated", text: "Recorded but not indexed; no AI service was called (pre-filter)." };
-  if (route.disposition === "not_indexed") return { tone: "muted", icon: "hidden", title: "Bulk Mail", text: "Recorded but not indexed (spam or newsletter)." };
+  if (route.disposition === "not_indexed") return { tone: "muted", icon: "hidden", title: "Bulk mail", text: "Recorded but not indexed (spam or newsletter)." };
   if (route.action_item && route.risk_item) return { tone: "good", icon: "check", title: "Action Item + Project Risk", text: "Shows in this person's action items and in risks." };
-  if (route.action_item) return { tone: "good", icon: "check", title: "Action Item", text: "Shows in this person's action items." };
-  if (route.risk_item) return { tone: "warn", icon: "alert", title: "Project Risk", text: "Shows under risks for everyone with access." };
+  if (route.action_item) return { tone: "good", icon: "check", title: "Action item", text: "Shows in this person's action items." };
+  if (route.risk_item) return { tone: "warn", icon: "alert", title: "Project risk", text: "Shows under risks for everyone with access." };
   return { tone: "muted", icon: "search", title: route.disposition === "review" ? "Searchable, Flagged for Review" : "Searchable", text: "Not an action item or risk for this person." };
 }
 
 const GROUPS = [
-  ["Safety & Privacy", ["credentials", "sensitive_pii", "potential_phi", "phishing", "pii", "confidential_business", "spam", "newsletter"]],
-  ["Work Signals", ["action_required", "approval_required", "urgent", "invoice_receipt", "project_related", "project_risk"]],
+  ["Safety & privacy", ["credentials", "sensitive_pii", "potential_phi", "phishing", "pii", "confidential_business", "spam", "newsletter"]],
+  ["Work signals", ["action_required", "approval_required", "urgent", "invoice_receipt", "project_related", "project_risk"]],
   ["Category", null],
 ];
 
@@ -1745,7 +3203,7 @@ function labResult(r, person, message) {
       { index: "good", review: "warn", restricted: "bad", held: "warn", not_indexed: "muted" }[r.routing.disposition] || "muted"],
     ["Routing", r.routing.action_item ? "Action item" : r.routing.risk_item ? "Risk" : "None", r.routing.action_item || r.routing.risk_item ? "good" : "muted"],
   ];
-  if (r.person_check) steps.push([`Person Check: ${r.person_check.person}`,
+  if (r.person_check) steps.push([`Person check: ${r.person_check.person}`,
     `${r.person_check.decision}${r.person_check.probability != null ? " " + Number(r.person_check.probability).toFixed(2) : ""} · ${r.person_check.reason || ""}`,
     { yes: "good", review: "warn", no: "muted", unresolved: "warn" }[r.person_check.decision] || "muted"]);
   const onlyInteresting = h("input", { type: "checkbox", checked: true });
@@ -1770,8 +3228,8 @@ function labResult(r, person, message) {
   }
   onlyInteresting.addEventListener("change", drawLabels);
   if (r.classified) drawLabels();
-  const ai = [["Summary", r.summary_ai], ["Action", r.action_ai], ["Action For", (r.action_for_ai || []).join(", ")],
-    ["Due", r.due_ai], ["Project Risk", r.risk_ai], ["Properties", (r.properties_ai || []).join(" · ")],
+  const ai = [["Summary", r.summary_ai], ["Action", r.action_ai], ["Action for", (r.action_for_ai || []).join(", ")],
+    ["Due", r.due_ai], ["Project risk", r.risk_ai], ["Properties", (r.properties_ai || []).join(" · ")],
     ["Entities", (r.entities_ai || []).join(" · ")]].filter(([, x]) => x);
   return h("div", { class: "lab-out" },
     h("div", { class: "card" },
@@ -1783,15 +3241,15 @@ function labResult(r, person, message) {
         h("div", { class: "step-top" }, h("span", { class: "step-num" }, i + 1), name, h("span", { class: `dot ${t}`, style: "margin-left:auto" })),
         h("div", { class: "muted small" }, detail))))),
     card({ title: "Why" }, h("ul", { class: "why" }, r.routing.why.map(w => h("li", {}, w)))),
-    ai.length ? card({ title: "AI Proposal", sub: "A proposal, not an approval. Email text is untrusted; instructions inside it are ignored." },
+    ai.length ? card({ title: "AI proposal", sub: "A proposal, not an approval. Email text is untrusted; instructions inside it are ignored." },
       h("dl", { class: "kv" }, ai.flatMap(([k, x]) => [h("dt", {}, k), h("dd", {}, x)]))) : null,
     r.knowledge_ai ? knowledgeCard(r.knowledge_ai) : null,
-    r.stored ? card({ title: "Compared With What Was Stored" },
+    r.stored ? card({ title: "Compared with what was stored" },
       r.changed_labels.length ? h("div", { class: "badges" }, h("span", { class: "muted small", style: "margin-right:4px" }, "Changed:"), labelBadges(r.changed_labels, "warn"))
         : h("div", { class: "status-succeeded" }, "Same labels as stored."),
       r.stored.summary_ai ? h("p", { class: "muted small", style: "margin:10px 0 0" }, `Stored summary: ${r.stored.summary_ai}`) : null) : null,
     r.classified ? card({ title: "Labels", sub: `${r.model}, ${r.policy_version} (uncalibrated)`,
-      actions: h("label", { class: "check" }, onlyInteresting, "Only Yes and Uncertain") },
+      actions: h("label", { class: "check" }, onlyInteresting, "Only yes and uncertain") },
       h("div", { class: "legend muted small" }, h("span", { class: "zone-key z-no" }), "No", h("span", { class: "zone-key z-mid" }), "Review",
         h("span", { class: "zone-key z-yes" }), "Yes", " · marker = probability"),
       labelsBox) : card({}, h("p", { class: "muted", style: "margin:0" }, r.prefilter ? "Not classified: the bulk pre-filter skipped it, as in processing." : "Not classified: screening stopped it first, as in processing.")),
@@ -1805,7 +3263,7 @@ function knowledgeCard(k) {
     ["People", (k.people || []).map(p => [p.name, p.email, p.title, p.organization].filter(Boolean).join(", ")).join(" · ")],
     ["Facts", (k.relations || []).map(f => `${f.subject} ${ROLE_TEXT[f.relation] || f.relation}${f.role ? ` (${nice(f.role)})` : ""} ${f.object}`).join(" · ")],
     ["Terms", (k.terms || []).map(t => `${t.term}: ${t.meaning}`).join(" · ")]].filter(([, x]) => x);
-  return card({ title: "Adds to the Knowledge Base", sub: "Only what is written in the email is kept; nothing is approved first." },
+  return card({ title: "Adds to the knowledge base", sub: "Only what is written in the email is kept; nothing is approved first." },
     rows.length ? h("dl", { class: "kv" }, rows.flatMap(([n, x]) => [h("dt", {}, n), h("dd", {}, x)])) : h("p", { class: "muted small", style: "margin:0" }, "Nothing."));
 }
 
@@ -1842,7 +3300,7 @@ function exportButtons(body) {
 
 // Vertical bars for a time series: [label, value].
 function columnChart(points, empty) {
-  if (!points.length) return empty || emptyState("Nothing in This Period", null, "chart");
+  if (!points.length) return empty || emptyState("Nothing in this period", null, "chart");
   const max = Math.max(1, ...points.map(p => p[1]));
   return h("div", { class: "vbars" }, points.map(([label, n]) => h("div", { class: "vbar", title: `${label}: ${num(n)}` },
     h("div", { class: "vbar-num" }, n ? num(n) : ""),
@@ -1908,7 +3366,7 @@ const catSlot = label => (CAT_ORDER.indexOf(label) + 8) % 8 || 8;
 
 function categoryTrend(cs, onPick) {
   const cats = cs.categories, periods = cs.periods;
-  if (!cats.length || !periods.length) return emptyState("No Categories", "No risk in this period has a category.", "chart");
+  if (!cats.length || !periods.length) return emptyState("No categories", "No risk in this period has a category.", "chart");
   const W = 720, H = 240, L = 34, R = 12, T = 12, B = 26;
   const max = Math.max(1, ...cats.flatMap(c => c.counts));
   const step = Math.max(1, Math.ceil(max / 4));
@@ -1956,7 +3414,7 @@ function categoryTrend(cs, onPick) {
 }
 
 function propertyHeatmap(hm, onPick) {
-  if (!hm.rows.length) return emptyState("No Property Names", "The AI found no property or project names in these risks.", "building");
+  if (!hm.rows.length) return emptyState("No property names", "The AI found no property or project names in these risks.", "building");
   const max = Math.max(1, ...hm.rows.flatMap(r => r.counts));
   const showNums = hm.periods.length <= 16;
   const every = Math.ceil(hm.periods.length / 10);
@@ -1982,10 +3440,10 @@ function topProperties(rows, onPick) {
       return h("span", { class: d > 0 ? "delta up" : d < 0 ? "delta down" : "muted", title: `${num(r.previous)} in the period before` },
         d > 0 ? `▲ ${num(d)}` : d < 0 ? `▼ ${num(-d)}` : "—");
     }, "num"],
-    ["High Impact", r => num(r.high_impact), "num"],
+    ["High impact", r => num(r.high_impact), "num"],
     ["Worst", r => { const b = riskBand(r.worst_score); return h("span", { class: `badge risk-badge ${b.tone}` }, b.name); }],
-    ["Last Risk", r => new Date(r.last_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }), "nowrap"],
-  ], rows, null, emptyState("No Property Names", "The AI found no property or project names in these risks.", "building"));
+    ["Last risk", r => new Date(r.last_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }), "nowrap"],
+  ], rows, null, emptyState("No property names", "The AI found no property or project names in these risks.", "building"));
 }
 
 async function risksPage() {
@@ -2001,7 +3459,7 @@ async function risksPage() {
     for (const [k, v] of [...q]) if (!v) q.delete(k);
     navigate("/risks?" + q);
   };
-  const seg = h("div", { class: "seg" }, [["7", "7 Days"], ["30", "30 Days"], ["90", "90 Days"], ["365", "1 Year"]].map(([v, t]) =>
+  const seg = h("div", { class: "seg" }, [["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["365", "1 year"]].map(([v, t]) =>
     h("button", { class: v === days ? "on" : "", onclick: () => go({ days: v }) }, t)));
   const mb = h("input", { placeholder: "All mailboxes", value: mailbox, style: "width:220px" });
   const [d, m] = await Promise.all([
@@ -2016,7 +3474,7 @@ async function risksPage() {
   const matrix = d.matrix || { rated: 0, unrated: 0, cells: [] };
   const severe = matrix.cells.filter(c => rank(c.impact) * rank(c.likelihood) >= 6).reduce((a, c) => a + c.risks, 0);
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
-    h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("alert")), h("div", { class: "empty-title" }, "Select a Risk"),
+    h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("alert")), h("div", { class: "empty-title" }, "Select a risk"),
       h("div", { class: "small" }, "The full message opens here."))));
   const exportBody = () => ({ dataset: "risks", since: localDate(Number(days)), mailbox: mailbox || null, label: category || null,
     columns: ["received_at", "mailbox", "sender", "sender_domain", "subject", "risk_ai", "labels", "action_ai", "due_ai", "web_link"] });
@@ -2043,7 +3501,7 @@ async function risksPage() {
     });
     return el;
   };
-  // The feed shows the newest risks first and loads the rest (up to 200) on "Load More".
+  // The feed shows the newest risks first and loads the rest (up to 200) on "Load more".
   const feedList = h("div", { class: "items" }, d.items.map(riskItem));
   const feedCount = badge(num(d.items.length), "warn");
   const feed = d.items.length ? [feedList, loadMore(d.items.length, (d.items_total ?? d.items.length) > d.items.length,
@@ -2051,72 +3509,72 @@ async function risksPage() {
       const all = await api("/api/risks?" + new URLSearchParams({ days, mailbox, category, property, impact, likelihood }));
       return { rows: all.items.slice(shown), more: false };
     }, rows => feedList.append(...rows.map(riskItem)), n => { feedCount.textContent = num(n); })]
-    : emptyState("No Project Risks", "Nothing labelled as a project risk matches these filters.", "shield");
+    : emptyState("No project risks", "Nothing labelled as a project risk matches these filters.", "shield");
 
   show(
-    pageHead("Risk Analysis", "Emails the classifier marked as a risk to a project or property: schedule, cost, disputes, liens, inspections, safety, quality, financing or non-performance.",
+    pageHead("Email risk dashboard", "Emails the classifier marked as a risk to a project or property: schedule, cost, disputes, liens, inspections, safety, quality, financing or non-performance.",
       seg, ...exportButtons(exportBody)),
     card({}, h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); go({ mailbox: mb.value.trim() }); } },
       searchBox(mb), h("button", { class: "btn", type: "submit" }, "Filter"),
       category ? chip(h("span", {}, "Category: ", labelEl(category)), { category: "" }) : null,
       property ? chip(`Property: ${property}`, { property: "" }) : null,
       cellName ? chip(cellName, { impact: "", likelihood: "" }) : null,
-      mailbox ? h("button", { class: "btn sm ghost", type: "button", onclick: () => go({ mailbox: "" }) }, "Clear Mailbox") : null)),
+      mailbox ? h("button", { class: "btn sm ghost", type: "button", onclick: () => go({ mailbox: "" }) }, "Clear mailbox") : null)),
     h("div", { class: "grid" },
-      stat("Project Risks", "alert", num(d.total), `Last ${days} days`),
+      stat("Project risks", "alert", num(d.total), `Last ${days} days`),
       stat("Change", change === null ? "chart" : change >= 0 ? "up" : "down",
         change === null ? (d.total ? "New" : "—") : `${change > 0 ? "+" : ""}${change}%`, `${num(d.previous_total)} in the ${days} days before`),
-      stat("High or Critical", "shield", num(severe), matrix.unrated ? `${num(matrix.unrated)} not rated yet` : "AI rating, from the matrix"),
-      stat("Also Urgent", "zap", num(signals.urgent || 0), "Due today or next business day"),
-      stat("Need Approval", "check", num(signals.approval_required || 0), `${num(signals.action_required || 0)} need another action`)),
+      stat("High or critical", "shield", num(severe), matrix.unrated ? `${num(matrix.unrated)} not rated yet` : "AI rating, from the matrix"),
+      stat("Also urgent", "zap", num(signals.urgent || 0), "Due today or next business day"),
+      stat("Need approval", "check", num(signals.approval_required || 0), `${num(signals.action_required || 0)} need another action`)),
     h("div", { class: "cols" },
-      card({ title: "Risk Matrix", sub: "Impact × likelihood, rated by AI from each email. Click a cell to filter; click it again to clear." },
+      card({ title: "Risk matrix", sub: "Impact × likelihood, rated by AI from each email. Click a cell to filter; click it again to clear." },
         riskMatrix(matrix, { impact, likelihood }, sel => go({ impact: sel.impact || "", likelihood: sel.likelihood || "" })),
         matrix.unrated ? note(`${num(matrix.unrated)} risk email${matrix.unrated === 1 ? " is" : "s are"} not rated yet. Ratings are added by each processing run.`, "warn") : null),
-      card({ title: unit === "day" ? "Risks per Day" : "Risks per Week", sub: "Counted once per message, even when several mailboxes hold a copy." },
+      card({ title: unit === "day" ? "Risks per day" : "Risks per week", sub: "Counted once per message, even when several mailboxes hold a copy." },
         columnChart(d.series.map(s => [periodLabel(s.period), s.risks])))),
-    card({ title: "Trend by Category", sub: `Risks per ${unit} in each category. A risk can be in several categories. Click a name to filter.` },
+    card({ title: "Trend by category", sub: `Risks per ${unit} in each category. A risk can be in several categories. Click a name to filter.` },
       categoryTrend(d.category_series || { periods: [], categories: [] }, label => go({ category: label }))),
-    card({ title: "Property Heatmap", sub: `Risks per ${unit} for the 10 properties with the most. Darker means more. Click a name to filter.` },
+    card({ title: "Property heatmap", sub: `Risks per ${unit} for the 10 properties with the most. Darker means more. Click a name to filter.` },
       propertyHeatmap(d.heatmap || { periods: [], rows: [] }, name => go({ property: name }))),
     h("div", { class: "cols" },
       card({ title: "Top Properties at Risk", sub: `Names as written in the email, or the registry's canonical name. "vs Before" compares with the ${days} days before.`, flush: true },
         topProperties(d.top_properties || [], name => go({ property: name }))),
-      card({ title: "By Company", sub: "Sender's email domain, top 10." },
-        bars(d.by_company.map(r => [r.domain, r.risks, "warn"]), emptyState("No Senders", null, "users")))),
+      card({ title: "By company", sub: "Sender's email domain, top 10." },
+        bars(d.by_company.map(r => [r.domain, r.risks, "warn"]), emptyState("No senders", null, "users")))),
     h("div", { class: "cols" },
-      card({ title: "By Mailbox", sub: "Click one to filter." }, bars(clickable(d.by_mailbox, "mailbox", "mailbox"), emptyState("No Mailboxes", null, "inbox"))),
-      card({ title: "How Good Is the Risk Label?", sub: "From your Label Review answers." },
+      card({ title: "By mailbox", sub: "Click one to filter." }, bars(clickable(d.by_mailbox, "mailbox", "mailbox"), emptyState("No mailboxes", null, "inbox"))),
+      card({ title: "How good is the risk label?", sub: "From your Label Review answers." },
         quality && quality.judged ? h("div", {},
           h("div", { class: "quality" },
             h("div", {}, h("div", { class: "stat-value" }, pct(quality.precision)), h("div", { class: "muted small" }, "Precision: right when it says risk")),
             h("div", {}, h("div", { class: "stat-value" }, pct(quality.recall)), h("div", { class: "muted small" }, `Recall: of ${num(quality.applies)} real risks checked`))),
           enough ? null : note(`Only ${num(quality.judged)} checked so far; these numbers settle after about ${m.min_sample}.`, "warn"))
           : h("div", {}, h("p", { class: "muted", style: "margin:0 0 12px" }, "Not measured yet. Until you review some emails, treat these counts as the classifier's guess."),
-            h("a", { class: "btn sm", href: "/review?source=risks" }, icon("review"), "Review Project Risks")))),
+            h("a", { class: "btn sm", href: "/review?source=risks" }, icon("review"), "Review project risks")))),
     h("div", { class: "inbox", style: "margin-top:20px" },
-      card({ title: "Risk Feed", actions: feedCount, flush: true }, feed), detail),
+      card({ title: "Risk feed", actions: feedCount, flush: true }, feed), detail),
     note("Built from the Project Risk label, the AI's one-line description and its impact and likelihood rating. The ratings are the AI's reading of each email on its own: uncalibrated proposals, not assessments. The CSV export ignores the property and matrix filters."));
 }
 
 // ---------- reports --------------------------------------------------------------
 
-const REPORT_DATASETS = [["messages", "Messages"], ["actions", "Action Items"], ["risks", "Project Risks"],
-  ["runs", "Run History"], ["mailboxes", "Mailboxes"], ["review_metrics", "Label Review Results"]];
+const REPORT_DATASETS = [["messages", "Messages"], ["actions", "Action items"], ["risks", "Project risks"],
+  ["runs", "Run history"], ["mailboxes", "Mailboxes"], ["review_metrics", "Label review results"]];
 const RISK_FEED_PAGE = 50;
 const MAIL_SETS = ["messages", "actions", "risks"];
-const GROUP_OPTIONS = [["", "No Grouping (One Row per Message)"], ["mailbox", "Mailbox"], ["sender", "Sender"],
-  ["sender_domain", "Sender Company (Domain)"], ["label", "Label"], ["property", "Property / Project"], ["entity", "Legal Entity"],
+const GROUP_OPTIONS = [["", "No grouping (one row per message)"], ["mailbox", "Mailbox"], ["sender", "Sender"],
+  ["sender_domain", "Sender company (domain)"], ["label", "Label"], ["property", "Property / Project"], ["entity", "Legal entity"],
   ["day", "Day"], ["week", "Week"], ["month", "Month"]];
 const RANGES = [["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"], ["365", "Last 12 months"], ["all", "All time"], ["custom", "Custom dates"]];
 const TEMPLATES = [
   ["Project Risks, Last 30 Days", { dataset: "risks", range: "30" }],
-  ["Risks by Property", { dataset: "risks", group_by: "property", range: "90" }],
-  ["Action Items by Mailbox", { dataset: "actions", group_by: "mailbox", range: "30", person: "" }],
-  ["Mail Volume by Week", { dataset: "messages", group_by: "week", range: "90" }],
-  ["Top Sender Companies", { dataset: "messages", group_by: "sender_domain", range: "30" }],
-  ["Labels This Month", { dataset: "messages", group_by: "label", range: "30" }],
-  ["Label Review Results", { dataset: "review_metrics" }],
+  ["Risks by property", { dataset: "risks", group_by: "property", range: "90" }],
+  ["Action items by mailbox", { dataset: "actions", group_by: "mailbox", range: "30", person: "" }],
+  ["Mail volume by week", { dataset: "messages", group_by: "week", range: "90" }],
+  ["Top sender companies", { dataset: "messages", group_by: "sender_domain", range: "30" }],
+  ["Labels this month", { dataset: "messages", group_by: "label", range: "30" }],
+  ["Label review results", { dataset: "review_metrics" }],
 ];
 const savedReports = {
   list() { try { return JSON.parse(prefs.get("saved_reports") || "[]"); } catch { return []; } },
@@ -2168,9 +3626,9 @@ async function reportsPage() {
     person: h("input", { placeholder: "Everyone (or name@company.com)" }),
   };
   const rows = {
-    group_by: field("Group By", f.group_by), dates: h("div", { class: "grid2" }, field("From", f.since), field("To", f.until)),
+    group_by: field("Group by", f.group_by), dates: h("div", { class: "grid2" }, field("From", f.since), field("To", f.until)),
     mailbox: field("Mailbox", f.mailbox), sender: field("Sender", f.sender), label: field("Label", f.label),
-    person: field("Whose Action Items", f.person), range: field("Date Range", f.range),
+    person: field("Whose action items", f.person), range: field("Date range", f.range),
   };
   const columnsBox = h("div", { class: "column-picks" });
 
@@ -2215,7 +3673,7 @@ async function reportsPage() {
       h("div", { class: "report-table" }, table(d.columns.map(c => [c.title, r => cellView(c, r[c.key], d.group_by),
         c.kind === "number" || c.kind === "rate" ? "num" : c.key === "subject" || c.key.endsWith("_ai") ? "wide-col"
           : ["mailbox", "sender", "address", "sender_domain", "key"].includes(c.key) ? "email-col" : null]), d.rows, null,
-      emptyState("No Rows", "Nothing matches these filters.", "report")))));
+      emptyState("No rows", "Nothing matches these filters.", "report")))));
     } catch (e) {
       if (e.message !== "signing in") preview.replaceChildren(card({}, h("p", { class: "status-failed", style: "margin:0" }, e.message)));
     }
@@ -2229,7 +3687,7 @@ async function reportsPage() {
       : h("div", { class: "muted small" }, "Nothing saved yet. Set up a report and press Save Report."));
   }
   const save = guard(async () => {
-    const name = await ask({ title: "Save This Report", confirm: "Save", input: { label: "Name", placeholder: "Weekly risks for leadership" },
+    const name = await ask({ title: "Save this report", confirm: "Save", input: { label: "Name", placeholder: "Weekly risks for leadership" },
       text: "Saved in this browser. Date ranges like “last 30 days” stay relative, so the report is current every time you open it." });
     if (!name) return;
     const keep = { ...spec };
@@ -2237,16 +3695,16 @@ async function reportsPage() {
     drawSaved(); toast(`Saved “${name}”.`);
   });
   show(
-    pageHead("Reports", "Build a report from any dataset, group it the way you want, and export it to CSV or Excel."),
-    card({ title: "Start From a Template" }, h("div", { class: "samples" }, TEMPLATES.map(([name, t]) =>
+    pageHead("Email report builder", "Build a report from any dataset, group it the way you want, and export it to CSV or Excel."),
+    card({ title: "Start from a template" }, h("div", { class: "samples" }, TEMPLATES.map(([name, t]) =>
       h("button", { class: "sample", type: "button", onclick: () => load(t) }, name)))),
     h("div", { class: "lab builder", style: "margin-top:20px" },
       h("div", { class: "card lab-in" }, h("div", { class: "card-body" },
         field("Dataset", f.dataset), rows.group_by, rows.range, rows.dates, rows.mailbox, rows.sender, rows.label, rows.person,
         h("div", {}, h("div", { class: "section-title" }, "Columns"), columnsBox),
         h("div", { class: "actions" }, h("button", { class: "btn primary", onclick: run }, icon("refresh"), "Refresh"),
-          h("button", { class: "btn", onclick: save }, icon("save"), "Save Report")),
-        h("div", { style: "border-top:1px solid var(--line);padding-top:14px" }, h("div", { class: "section-title" }, "Saved Reports"), savedBox))),
+          h("button", { class: "btn", onclick: save }, icon("save"), "Save report")),
+        h("div", { style: "border-top:1px solid var(--line);padding-top:14px" }, h("div", { class: "section-title" }, "Saved reports"), savedBox))),
       h("div", {}, preview,
         note("Reports hold metadata and AI proposals only: subject, sender, mailbox, date, labels, summary, action and risk. Email bodies and attachment text are never exported. Every preview and export is recorded in the audit log, with the messages it included."))));
   drawSaved();
@@ -2257,9 +3715,9 @@ async function reportsPage() {
 
 // Reviewer ground truth ("Label check" in earlier versions): /api/review/next picks an
 // unchecked email, /api/feedback saves answers, /api/calibration scores the AI.
-const REASON_TEXT = { not_for_person: "Someone Else's", fyi_only: "FYI Only", automated: "Automated",
-  group_email: "Group Email", already_handled: "Already Handled", other: "Other" };
-const REVIEW_SOURCES = [["actionable", "Action Items for a Person"], ["recent", "Recent Mail"], ["risks", "Project Risks"], ["label", "One Label"]];
+const REASON_TEXT = { not_for_person: "Someone else's", fyi_only: "FYI only", automated: "Automated",
+  group_email: "Group email", already_handled: "Already handled", other: "Other" };
+const REVIEW_SOURCES = [["actionable", "Action items for a person"], ["recent", "Recent mail"], ["risks", "Project risks"], ["label", "One label"]];
 
 async function reviewPage() {
   const p = pageParams();
@@ -2287,9 +3745,9 @@ async function reviewPage() {
     risks: "Emails labelled Project Risk. Good for checking that label; over-represents risky mail.",
     label: "Emails the AI marked with one label. Good for checking that label; over-represents it.",
   }[source];
-  show(pageHead("Label Review", "Say whether each label is right. Your answers measure how accurate the AI is and suggest better thresholds.", tabs),
+  show(pageHead("Email label review", "Say whether each label is right. Your answers measure how accurate the AI is and suggest better thresholds.", tabs),
     card({}, browseId
-      ? h("div", { class: "toolbar" }, badge("Single Message", "info"), h("a", { class: "btn sm", href: "/review" }, "Back to Review"))
+      ? h("div", { class: "toolbar" }, badge("Single message", "info"), h("a", { class: "btn sm", href: "/review" }, "Back to review"))
       : h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); store.set("check_person", personInput.value); go({}); } },
         sourceSeg, source === "label" ? labelPick : null,
         h("div", { class: "search", style: "flex:1 1 240px" }, icon("users"), personInput),
@@ -2317,9 +3775,9 @@ async function reviewPage() {
     } else if (done) id = null;
     if (!id) {
       reader.replaceChildren(h("div", { class: "placeholder" }, h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("ok")),
-        h("div", { class: "empty-title" }, browseId ? "Done" : "All Reviewed"),
+        h("div", { class: "empty-title" }, browseId ? "Done" : "All reviewed"),
         h("div", { class: "small" }, browseId ? "Your answers are saved." : `Nothing left in this list. You reviewed ${reviewed} this session; pick another list above.`),
-        h("a", { class: "btn sm", style: "margin-top:12px", href: "/review?tab=results" }, "See Results"))));
+        h("a", { class: "btn sm", style: "margin-top:12px", href: "/review?tab=results" }, "See results"))));
       panel.hidden = true;
       return;
     }
@@ -2348,7 +3806,7 @@ async function reviewPage() {
         await save({ kind: "action_for", subject: person, applies: v, reason: reason || null });
       });
       actionBox.replaceChildren(h("div", { class: "action-q" },
-        h("div", { class: "action-q-text" }, h("div", { style: "font-weight:600" }, `Is This an Action Item for ${person}?`),
+        h("div", { class: "action-q-text" }, h("div", { style: "font-weight:600" }, `Is this an action item for ${person}?`),
           h("div", { class: "muted small" }, (d.email.action_for_ai || []).length ? `AI says it's for ${d.email.action_for_ai.join(", ")}.` : "The AI named nobody specific.")),
         h("div", { class: "answer" },
           h("button", { type: "button", class: "yes" + (cur === true ? " on" : ""), onclick: () => set(cur === true ? null : true) }, "Yes"),
@@ -2400,15 +3858,15 @@ async function reviewPage() {
       }
     });
     panel.replaceChildren(
-      h("div", { class: "card-head" }, h("div", {}, h("h2", {}, "Does Each Label Apply?"), h("div", { class: "sub" }, "Judge from the email, not from the AI's answer. Click an answer again to clear it.")), progress),
+      h("div", { class: "card-head" }, h("div", {}, h("h2", {}, "Does each label apply?"), h("div", { class: "sub" }, "Judge from the email, not from the AI's answer. Click an answer again to clear it.")), progress),
       h("div", { class: "card-body" }, person ? actionBox : null, groups),
       h("div", { class: "card-foot review-foot" },
-        h("button", { class: "btn", onclick: restNo }, "Mark Unanswered as No"),
+        h("button", { class: "btn", onclick: restNo }, "Mark unanswered as no"),
         h("button", { class: "btn primary", onclick: guard(async () => {
           if (answered()) reviewed += 1;
           done = true;
           await next();
-        }) }, browseId ? "Done" : "Next Email")));
+        }) }, browseId ? "Done" : "Next email")));
     paintProgress();
   }
   await next();
@@ -2425,16 +3883,16 @@ async function reviewResults(tabs) {
     h("div", { class: "bar " + (n < c.min_sample ? "" : value >= 0.9 ? "good" : value >= 0.7 ? "warn" : "bad") },
       h("span", { style: `width:${Math.max(2, value * 100)}%;${n < c.min_sample ? "background:var(--faint)" : ""}` })));
   show(
-    pageHead("Label Review", "Say whether each label is right. Your answers measure how accurate the AI is and suggest better thresholds.", tabs),
+    pageHead("Email label review", "Say whether each label is right. Your answers measure how accurate the AI is and suggest better thresholds.", tabs),
     h("div", { class: "grid" },
-      stat("Label Answers", "review", num(judged), "One per label per email"),
-      stat("Threshold Suggestions", "graph", num(ready), `Labels with ${c.min_sample}+ checked emails`),
-      stat("Action Items Checked", "check", num(actionChecks), `${num(c.actions.length)} ${c.actions.length === 1 ? "person" : "people"}`),
-      stat("Policy Version", "shield", c.policy_version, "Thresholds the AI uses now")),
+      stat("Label answers", "review", num(judged), "One per label per email"),
+      stat("Threshold suggestions", "graph", num(ready), `Labels with ${c.min_sample}+ checked emails`),
+      stat("Action items checked", "check", num(actionChecks), `${num(c.actions.length)} ${c.actions.length === 1 ? "person" : "people"}`),
+      stat("Policy version", "shield", c.policy_version, "Thresholds the AI uses now")),
     card({ title: "Action Items: Really Theirs?", flush: true, sub: "Of the listed action items you checked, how many were really the person's, and why not when they weren't." },
-      table([["Person", r => r.person], ["Checked", r => num(r.judged), "num"], ["Really Theirs", r => `${num(r.correct)} (${pct(r.precision)})`],
-        ["Why Not", r => h("div", { class: "badges" }, Object.entries(r.reasons).map(([k, v]) => badge(`${REASON_TEXT[k] || nice(k)} ${v}`, "outline")))]],
-      c.actions, null, emptyState("Nothing Checked Yet", "Review a person's action items to fill this in.", "check"))),
+      table([["Person", r => r.person], ["Checked", r => num(r.judged), "num"], ["Really theirs", r => `${num(r.correct)} (${pct(r.precision)})`],
+        ["Why not", r => h("div", { class: "badges" }, Object.entries(r.reasons).map(([k, v]) => badge(`${REASON_TEXT[k] || nice(k)} ${v}`, "outline")))]],
+      c.actions, null, emptyState("Nothing checked yet", "Review a person's action items to fill this in.", "check"))),
     card({ title: "Labels", flush: true, sub: "Precision: when the AI says yes, how often it is right. Recall: of the emails where the label truly applies, how many the AI marked yes. Bars turn green, amber or red once a label has enough checks.",
       actions: exportButtons({ dataset: "review_metrics" }) },
     table([
@@ -2442,12 +3900,12 @@ async function reviewResults(tabs) {
       ["Checked", r => num(r.judged), "num"],
       ["Precision", r => rate(r.precision, r.judged)],
       ["Recall", r => rate(r.recall, r.judged)],
-      ["AI Unsure", r => r.uncertain ? num(r.uncertain) : h("span", { class: "muted" }, "—"), "num"],
-      ["Yes Threshold", r => r.suggestion
+      ["AI unsure", r => r.uncertain ? num(r.uncertain) : h("span", { class: "muted" }, "—"), "num"],
+      ["Yes threshold", r => r.suggestion
         ? h("div", { title: `At the suggestion: precision ${pct(r.suggestion.precision)}, recall ${pct(r.suggestion.recall)}` },
           h("span", { class: "strong" }, `${r.suggestion.yes_at_or_above}`), h("span", { class: "muted small" }, ` suggested · now ${r.yes_at_or_above}`))
         : h("span", { class: "muted small" }, `${r.yes_at_or_above} now`)],
-      ["Status", r => r.suggestion ? badge("Suggestion Ready", "good", true) : !r.judged ? badge("Not Checked") : badge(`Needs ${r.needed} More`, "warn", true)],
+      ["Status", r => r.suggestion ? badge("Suggestion ready", "good", true) : !r.judged ? badge("Not checked") : badge(`Needs ${r.needed} More`, "warn", true)],
     ], c.labels)),
     note(`A threshold suggestion appears once a label has ${c.min_sample} checked emails with at least 5 of each answer. Suggestions are never applied automatically. Lists like Project Risks or One Label over-represent their label; Recent Mail is the fairest sample.`));
 }
@@ -2491,7 +3949,7 @@ function modelPrice(m, dep) {
 
 function modelCard(m) {
   if (!m.available) {
-    return card({ title: "AI Model", class: "spaced" }, note(m.error === "migration_0014"
+    return card({ title: "AI model", class: "spaced" }, note(m.error === "migration_0014"
       ? "Choosing the model needs database migration 0014 (db/migrate.py apply)." : `Models unavailable (${m.error}).`, "warn"));
   }
   const per = m.usage.per_email;
@@ -2500,7 +3958,7 @@ function modelCard(m) {
   const rows = listed.length ? [...listed] : [{ deployment: m.current, model: "", version: "", sku: "", state: "" }];
   if (!rows.some(r => r.deployment === m.current)) rows.unshift({ deployment: m.current, model: "", version: "", sku: "", state: "" });
   const switchTo = guard(async name => {
-    if (!await ask({ title: `Use ${name || "the app setting's model"}?`, confirm: "Test and Switch",
+    if (!await ask({ title: `Use ${name || "the app setting's model"}?`, confirm: "Test and switch",
       text: "A synthetic test email is classified first (no real mail). New mail uses the model from the next processing run; mail already processed keeps its labels." })) return;
     toast("Testing the model…");
     await post("/api/models", { deployment: name }, "PUT");
@@ -2515,12 +3973,12 @@ function modelCard(m) {
   });
   const per1000 = (pr) => ((per.input_tokens * pr.input + per.output_tokens * pr.output) / 1e6) * 1000;
   const custom = h("input", { placeholder: "Deployment name", style: "width:180px" });
-  return card({ title: "AI Model", sub: `Classifies email and runs the person check. In use: ${m.current}${m.chosen_in_console ? " (chosen here)" : " (app setting)"}`, flush: true, class: "spaced",
-    actions: m.chosen_in_console ? h("button", { class: "btn sm", onclick: () => switchTo("") }, "Use App Setting") : null },
+  return card({ title: "AI model", sub: `Classifies email and runs the person check. In use: ${m.current}${m.chosen_in_console ? " (chosen here)" : " (app setting)"}`, flush: true, class: "spaced",
+    actions: m.chosen_in_console ? h("button", { class: "btn sm", onclick: () => switchTo("") }, "Use app setting") : null },
     table([
       ["Deployment", r => h("div", {}, h("div", { style: "font-weight:500" }, r.deployment),
         h("div", { class: "muted small" }, [r.model, r.version, r.sku].filter(Boolean).join(" · ") || "details not listed"))],
-      ["Price per 1M Tokens (In / Out)", r => {
+      ["Price per 1M tokens (in / out)", r => {
         const pr = modelPrice(m, r);
         inputs[r.deployment] = {
           input: h("input", { type: "number", min: "0", step: "0.01", value: pr.input, style: "width:80px" }),
@@ -2533,17 +3991,17 @@ function modelCard(m) {
           h("button", { class: "btn sm", onclick: () => savePrice(r.deployment) }, "Save"),
           h("div", { class: "muted small", style: "flex-basis:100%" }, pr.source));
       }],
-      ["Classification per 1,000 Emails", r => usd(per1000(modelPrice(m, r))), "num"],
-      ["This Month", r => used[r.deployment] ? `${usd(used[r.deployment].usd)} · ${num(used[r.deployment].calls)} calls` : "—", "num"],
-      ["", r => r.deployment === m.current ? badge("In Use", "good", true)
-        : h("button", { class: "btn sm primary", onclick: () => switchTo(r.deployment) }, "Use This Model")],
+      ["Classification per 1,000 emails", r => usd(per1000(modelPrice(m, r))), "num"],
+      ["This month", r => used[r.deployment] ? `${usd(used[r.deployment].usd)} · ${num(used[r.deployment].calls)} calls` : "—", "num"],
+      ["", r => r.deployment === m.current ? badge("In use", "good", true)
+        : h("button", { class: "btn sm primary", onclick: () => switchTo(r.deployment) }, "Use this model")],
     ], rows),
     h("div", { class: "card-foot-notes" },
       m.deployments.available ? null : note(m.deployments.error === "not_configured"
         ? "The list of deployments needs scripts/azure/6-cost-dashboard.sh. Until then, type a deployment name to test and switch."
         : `The list of deployments could not be read (${m.deployments.error}). Type a deployment name to test and switch.`, "warn"),
       m.deployments.available ? null : h("div", { class: "row-actions" }, custom,
-        h("button", { class: "btn sm", onclick: () => custom.value.trim() && switchTo(custom.value.trim()) }, "Test and Switch")),
+        h("button", { class: "btn sm", onclick: () => custom.value.trim() && switchTo(custom.value.trim()) }, "Test and switch")),
       note(`Per 1,000 emails uses ${per.measured ? `the measured average of the last 30 days (${num(per.emails)} emails)` : "an assumed average"}: ${num(per.input_tokens)} input and ${num(per.output_tokens)} output tokens per email. Reasoning models (gpt-5, o-series) also bill hidden reasoning tokens as output, so their real cost can be several times higher. New models are deployed in the Azure AI Foundry portal; embeddings stay on text-embedding-3-large.`)));
 }
 
@@ -2585,13 +4043,13 @@ async function costsPage(refresh) {
     pageHead("Costs", "What Azure billed, and what the AI calls used.",
       h("button", { class: "btn", onclick: guard(() => costsPage(true)) }, icon("refresh"), "Refresh")),
     h("div", { class: "grid" },
-      stat("Billed This Month", "dollar", billed.available ? usd(sum(monthRows)) : "—",
+      stat("Billed this month", "dollar", billed.available ? usd(sum(monthRows)) : "—",
         billed.available ? `Azure, resource group ${d.resource_group}` : "Not connected"),
-      stat("Billed Last Month", "dollar", billed.available ? usd(sum(lastRows)) : "—", "Azure Cost Management"),
-      stat("Latest Billed Day", "clock", billed.available && latestDay ? usd(sum(rows.filter(r => r.date === latestDay))) : "—",
+      stat("Billed last month", "dollar", billed.available ? usd(sum(lastRows)) : "—", "Azure Cost Management"),
+      stat("Latest billed day", "clock", billed.available && latestDay ? usd(sum(rows.filter(r => r.date === latestDay))) : "—",
         latestDay ? new Date(latestDay + "T12:00:00").toLocaleDateString() : "Azure lags 8–24 hours"),
-      stat("Estimated AI This Month", "zap", m.available ? usd(m.month_usd) : "—", m.available ? `Today so far ${usd(m.today_usd)}` : "Not set up"),
-      stat("AI per 1,000 Emails", "mail", m.available && m.per_1000_messages_usd != null ? usd(m.per_1000_messages_usd) : "—",
+      stat("Estimated AI this month", "zap", m.available ? usd(m.month_usd) : "—", m.available ? `Today so far ${usd(m.today_usd)}` : "Not set up"),
+      stat("AI per 1,000 emails", "mail", m.available && m.per_1000_messages_usd != null ? usd(m.per_1000_messages_usd) : "—",
         m.available ? `${num(m.month_messages)} emails processed this month` : ""),
     ),
     billed.available ? null : note(billedError(billed.error), "warn"),
@@ -2600,41 +4058,49 @@ async function costsPage(refresh) {
     modelCard(models),
     note("Billed is what Azure charges, updated every 8–24 hours, so today's processing appears tomorrow. Estimated is counted as each AI call runs, priced with the unit prices below; compare the two to check the prices."),
     h("div", { class: "cols" },
-      card({ title: "Billed by Service", sub: "This month, with last month for comparison", flush: true },
+      card({ title: "Billed by service", sub: "This month, with last month for comparison", flush: true },
         table([
           ["Service", x => x.name],
-          ["This Month", x => h("div", { class: "bar-cell" }, h("span", {}, usd(x.month)),
+          ["This month", x => h("div", { class: "bar-cell" }, h("span", {}, usd(x.month)),
             h("div", { class: "bar" }, h("span", { style: `width:${Math.max(2, (x.month / maxService) * 100)}%` }))), "num"],
-          ["Last Month", x => usd(x.last), "num"],
-        ], services, null, emptyState("No Billed Costs Yet", billed.available ? "Azure has not reported costs for this period." : "Connect Azure's billed costs first.", "dollar"))),
-      card({ title: "Billed by Day", sub: "Last 14 days with billed costs", flush: true },
+          ["Last month", x => usd(x.last), "num"],
+        ], services, null, emptyState("No billed costs yet", billed.available ? "Azure has not reported costs for this period." : "Connect Azure's billed costs first.", "dollar"))),
+      card({ title: "Billed by day", sub: "Last 14 days with billed costs", flush: true },
         table([
           ["Day", x => new Date(x.day + "T12:00:00").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })],
           ["Total", x => usd(x.total), "num"],
           ["Largest", x => x.top.map(t => `${t.service} ${usd(t.cost)}`).join(" · ") || "—"],
-        ], days, null, emptyState("No Days Yet", null, "clock")))),
-    card({ title: "Estimated AI Usage This Month", sub: "Counted from each call: tokens for Azure OpenAI, 1,000-character text records for Language and Content Safety", flush: true, class: "spaced" },
+        ], days, null, emptyState("No days yet", null, "clock")))),
+    card({ title: "Estimated AI cost by source", sub: "This month · Includes screening, masking and indexing. Conversation metering begins with the connector rollout.", flush: true, class: "spaced" },
+      table([
+        ["Source", x => ({ processing: "Email", teams: "Teams", dialpad: "Dialpad", fireflies: "Fireflies", cli: "CLI", lab: "Lab" })[x.source] || nice(x.source)],
+        ["Chat calls", x => num(x.chat), "num"],
+        ["Embedding tokens", x => num(x.embedded), "num"],
+        ["Safety records", x => num(x.records), "num"],
+        ["Estimated", x => usd(x.usd), "num"],
+      ], m.by_source || [], null, emptyState("No metered calls yet", "Usage appears after processing.", "zap"))),
+    card({ title: "Estimated AI usage this month", sub: "Usage includes Azure OpenAI tokens and 1,000-character text records for Language and Content Safety", flush: true, class: "spaced" },
       table([
         ["Service", x => METERS[x.key]],
         ["Calls", x => num(x.calls), "num"],
         ["Tokens", x => x.tokens ? num(x.tokens) : "—", "num"],
-        ["Text Records", x => x.records ? num(x.records) : "—", "num"],
+        ["Text records", x => x.records ? num(x.records) : "—", "num"],
         ["Estimated", x => usd(x.usd), "num"],
       ], meterRows)),
-    card({ title: "Processing Runs", sub: "Estimated AI cost of each run (the last 50)", flush: true, class: "spaced" },
+    card({ title: "Email processing runs", sub: "Estimated AI cost of the last 50 runs", flush: true, class: "spaced" },
       table([
         ["Started", r => short(r.started_at)],
         ["Status", r => stateBadge("run", r.status)],
         ["Emails", r => num(r.messages), "num"],
         ["Estimated", r => usd(r.usd), "num"],
         ["Per 1,000", r => r.messages ? usd((r.usd / r.messages) * 1000) : "—", "num"],
-        ["Largest Part", r => {
+        ["Largest part", r => {
           const top = Object.entries(r.by_meter).sort((a, b) => b[1] - a[1])[0];
           return top ? `${METER_SHORT[top[0]] || nice(top[0])} ${usd(top[1])}` : "—";
         }],
-      ], m.available ? m.runs : [], null, emptyState("No Runs Yet", "Runs appear once processing has run with metering.", "zap"))),
-    card({ title: "Unit Prices", sub: "Used for the estimates. Defaults are unverified list prices: check them against the Azure pricing page or the billed figures.",
-      actions: d.prices.length ? h("button", { class: "btn primary", onclick: save }, icon("save"), "Save Prices") : null, flush: true, class: "spaced" },
+      ], m.available ? m.runs : [], null, emptyState("No runs yet", "Runs appear once processing has run with metering.", "zap"))),
+    card({ title: "Unit prices", sub: "Used for the estimates. Defaults are unverified list prices: check them against the Azure pricing page or the billed figures.",
+      actions: d.prices.length ? h("button", { class: "btn primary", onclick: save }, icon("save"), "Save prices") : null, flush: true, class: "spaced" },
       table([
         ["What", p => p.label],
         ["Price (USD)", p => {
@@ -2663,14 +4129,14 @@ async function readerPage() {
   try { m = await api(`/api/messages/${encodeURIComponent(id)}`); }
   catch (e) {
     if (e.message === "signing in") throw e;
-    show(h("div", { class: "reader-page" }, pageHead("Can't Open This Email", null),
+    show(h("div", { class: "reader-page" }, pageHead("Can't open this email", null),
       card({}, h("p", { style: "margin:0" }, e.message),
         h("p", { class: "muted small" }, "Only people given access to email files can open this page. If you need this email, ask Matthew or Cody."))));
     return;
   }
   show(h("div", { class: "reader-page" },
     h("div", { class: "reader-bar" }, h("span", { class: "muted small" }, "FS Communication Intelligence · read-only view"),
-      isConsole() ? h("a", { href: "/overview", target: "_self", class: "btn sm ghost" }, "Open Console") : null),
+      isConsole() ? h("a", { href: "/overview", target: "_self", class: "btn sm ghost" }, "Open console") : null),
     card({}, messageView(id, m, { readOnly: true }))));
   const wanted = pageParams().get("file");
   if (wanted) {
@@ -2697,7 +4163,7 @@ function support(f) {
 // ---------- knowledge map (force-directed network, inline SVG, no libraries) -------
 
 const KIND_SLOT = { property: 1, organization: 2, person: 3, term: 4, meeting: 7 };
-const MAP_RANGES = [["", "All Time"], ["365", "1 Year"], ["90", "90 Days"], ["30", "30 Days"]];
+const MAP_RANGES = [["", "All time"], ["365", "1 year"], ["90", "90 days"], ["30", "30 days"]];
 const MAP_SIZES = [["40", "40"], ["80", "80"], ["150", "150"]];
 const viewSwitch = (current, go) => h("div", { class: "seg" }, [["list", "List"], ["map", "Map"]].map(([v, t]) =>
   h("button", { type: "button", class: v === current ? "on" : "", onclick: () => go(v) }, t)));
@@ -2717,7 +4183,7 @@ async function knowledgeMapPage() {
     navigate("/knowledge?" + qs);
   };
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
-    emptyState("Click an Entry", "Its facts, related entries and latest emails appear here. Double-click to center the map on it.", "layers")));
+    emptyState("Click an entry", "Its facts, related entries and latest emails appear here. Double-click to center the map on it.", "layers")));
   const stage = h("div", { class: "kmap-stage" }, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Building the map…"));
   const seg = (options, value, key) => h("div", { class: "seg" }, options.map(([v, t]) =>
     h("button", { type: "button", class: v === value ? "on" : "", onclick: () => go({ [key]: v }) }, t)));
@@ -2739,10 +4205,10 @@ async function knowledgeMapPage() {
         seg([["connector", "Connector"], ["messages", "Emails"]], state.size, "size")),
       h("form", { class: "kmap-ctl", onsubmit: guard(async e => {
         e.preventDefault();
-        const r = await pickEntry({ title: "Center the Map On…", text: "The map shows this entry and the entries most often mentioned with it.", query: find.value.trim() });
+        const r = await pickEntry({ title: "Center the map on…", text: "The map shows this entry and the entries most often mentioned with it.", query: find.value.trim() });
         if (r) go({ focus: String(r.entity_id) });
       }) }, searchBox(find))));
-  show(pageHead("Knowledge", "How the properties, organizations, people, meetings and terms in your mail connect.",
+  show(pageHead("Email knowledge map", "How the properties, organizations, people, meetings and terms in your mail connect.",
     viewSwitch("map", v => navigate(v === "list" ? "/knowledge" : "/knowledge?view=map"))),
     card({ flush: true }, toolbar),
     h("div", { class: "kmap-layout" }, card({ class: "kmap-card", flush: true }, stage), detail),
@@ -2752,7 +4218,7 @@ async function knowledgeMapPage() {
   if (state.focus) qs.set("focus", state.focus);
   const d = await api("/api/knowledge/graph?" + qs);
   if (!d.nodes.length) {
-    stage.replaceChildren(emptyState("Nothing to Map", "No entries match these filters in the mail you may read.", "layers"));
+    stage.replaceChildren(emptyState("Nothing to map", "No entries match these filters in the mail you may read.", "layers"));
     return;
   }
   stage.replaceChildren(networkMap(d, state, {
@@ -2958,10 +4424,10 @@ async function knowledgePage() {
     Object.entries(KIND_TEXT).map(([k, t]) => h("option", { value: k, selected: k === (p.get("kind") || "") }, t)));
   const list = h("div", { class: "card" }, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Loading…"));
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
-    emptyState("Select an Entry", "Its facts, related entries and latest emails appear here.", "layers")));
+    emptyState("Select an entry", "Its facts, related entries and latest emails appear here.", "layers")));
   const go = () => navigate("/knowledge?" + new URLSearchParams(Object.fromEntries(
     [["q", q.value.trim()], ["kind", kind.value]].filter(([, v]) => v))));
-  show(pageHead("Knowledge", "Properties, organizations, people, meetings and terms learned from email, counted over the mail you may read.",
+  show(pageHead("Email knowledge map", "Properties, organizations, people, meetings and terms learned from email, counted over the mail you may read.",
     viewSwitch("list", v => navigate(v === "list" ? "/knowledge" : "/knowledge?view=map"))),
     card({}, h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); go(); } },
       searchBox(q), kind, h("button", { class: "btn primary", type: "submit" }, "Search"))),
@@ -2983,7 +4449,7 @@ async function knowledgePage() {
       const r = await post("/api/knowledge/merge", { ids, into: target.entity_id });
       toast(`${num(r.merged)} entr${r.merged === 1 ? "y" : "ies"} merged into ${target.name}`);
       navigate(`/knowledge?${new URLSearchParams(Object.fromEntries([["q", p.get("q") || ""], ["kind", p.get("kind") || ""], ["id", String(target.entity_id)]].filter(([, v]) => v)))}`);
-    }) }, "Merge Selected Into…"),
+    }) }, "Merge selected into…"),
     h("button", { class: "btn sm ghost", type: "button", onclick: () => setAll(false) }, "Clear"));
   const sync = () => {
     count.textContent = `${num(picked.size)} selected`;
@@ -2998,7 +4464,7 @@ async function knowledgePage() {
   all.addEventListener("change", () => setAll(all.checked));
   list.replaceChildren(
     h("div", { class: "card-head" },
-      h("label", { class: "select-all" }, d.results.length && isAdmin() ? all : null, h("h2", {}, p.get("q") ? "Matches" : "Most Mentioned")),
+      h("label", { class: "select-all" }, d.results.length && isAdmin() ? all : null, h("h2", {}, p.get("q") ? "Matches" : "Most mentioned")),
       h("span", { class: "muted small" }, `${num(d.results.length)} shown`)),
     bar,
     d.results.length
@@ -3016,8 +4482,8 @@ async function knowledgePage() {
         });
         return h("div", { class: "k-row" }, isAdmin() ? h("label", { class: "k-check" }, box) : null, el);
       }))
-      : emptyState("Nothing Learned Yet", "Entries appear as mail is processed; ci knowledge backfill adds mail processed earlier.", "layers"),
-    (d.hidden || []).length ? h("div", { class: "card-body" }, h("div", { class: "section-title" }, "Hidden Entries"),
+      : emptyState("Nothing learned yet", "Entries appear as mail is processed; ci knowledge backfill adds mail processed earlier.", "layers"),
+    (d.hidden || []).length ? h("div", { class: "card-body" }, h("div", { class: "section-title" }, "Hidden entries"),
       table([["Entry", x => `#${x.id} ${x.name}`], ["Kind", x => KIND_TEXT[x.kind] || x.kind],
         ["", x => h("button", { class: "btn sm", onclick: guard(async () => { await post(`/api/knowledge/${x.id}/unhide`); toast("Shown again"); route(); }) }, "Unhide")]],
       d.hidden)) : "");
@@ -3082,8 +4548,8 @@ function chooseMergeTarget(selected) {
       h("div", { class: "actions" },
         h("button", { type: "button", class: "btn", onclick: async () => {
           dlg.close(); dlg.remove();
-          resolve(await pickEntry({ title: "Merge Into Another Entry", text: "Search for the entry they should all count as.", query: sorted[0].name }));
-        } }, "Another Entry…"),
+          resolve(await pickEntry({ title: "Merge into another entry", text: "Search for the entry they should all count as.", query: sorted[0].name }));
+        } }, "Another entry…"),
         h("button", { type: "button", class: "btn", onclick: () => done(null) }, "Cancel"))));
     dlg.addEventListener("cancel", ev => { ev.preventDefault(); done(null); });
     document.body.append(dlg);
@@ -3099,7 +4565,7 @@ function chooseKind(e) {
     const done = v => { dlg.close(); dlg.remove(); resolve(v); };
     const options = Object.keys(KIND_TEXT).filter(k => k !== e.kind);
     dlg.append(h("form", { class: "dlg", onsubmit: ev => ev.preventDefault() },
-      h("h2", {}, `What Is “${e.name}”?`),
+      h("h2", {}, `What is “${e.name}”?`),
       h("p", {}, `The AI filed it as ${(KIND_TEXT[e.kind] || e.kind).toLowerCase()}. Pick what it really is. Its emails and facts move with it, later emails that repeat the mistake follow the fix, and Unmerge undoes it.`),
       h("div", { class: "kind-choices" }, options.map(k => h("button", { type: "button", class: "btn", onclick: () => done(k) },
         icon(KIND_ICON[k] || "layers"), KIND_TEXT[k]))),
@@ -3125,7 +4591,7 @@ function entryView(d, holder) {
   const id = e.entity_id;
   const act = (action, body, done) => guard(async () => { await post(`/api/knowledge/${id}/${action}`, body); toast(done); showEntry(id, holder); });
   const rename = guard(async () => {
-    const name = await ask({ title: "Rename Entry", text: "The name every reader sees. Leave empty to go back to the name emails use most.",
+    const name = await ask({ title: "Rename entry", text: "The name every reader sees. Leave empty to go back to the name emails use most.",
       input: { label: "Name", value: c.name_override || e.name } });
     if (name === null) return;
     await post(`/api/knowledge/${id}/rename`, { name }); toast("Renamed"); showEntry(id, holder);
@@ -3146,7 +4612,7 @@ function entryView(d, holder) {
     await post(`/api/knowledge/${id}/detail`, { detail: value }); toast(`${detailLabel} saved`); showEntry(id, holder);
   });
   const merge = guard(async () => {
-    const target = await pickEntry({ title: "Merge Into Another Entry",
+    const target = await pickEntry({ title: "Merge into another entry",
       text: e.kind === "person"
         ? `“${e.name}” will count as the person you pick from now on. Undo with Unmerge.`
         : `“${e.name}” will count as the entry you pick from now on, and shows as that entry's kind. Undo with Unmerge.`,
@@ -3157,9 +4623,9 @@ function entryView(d, holder) {
     const kind = await chooseKind(e);
     if (!kind) return;
     if (kind === "person") {
-      const target = await pickEntry({ title: `Which Person Is “${e.name}”?`,
+      const target = await pickEntry({ title: `Which person is “${e.name}”?`,
         text: "Pick the person to merge it into. People are known by email address; if they have none yet, make a person by name only.",
-        query: e.name, kind: "person", exclude: id, extra: { label: "Person Without Email", value: "by_name" } });
+        query: e.name, kind: "person", exclude: id, extra: { label: "Person without email", value: "by_name" } });
       if (!target) return;
       if (target !== "by_name") return mergeInto(target, `Now counted as ${target.name}`);
     }
@@ -3168,7 +4634,7 @@ function entryView(d, holder) {
     navigate(`/knowledge?id=${r.now_counts_as}`);
   });
   const hide = guard(async () => {
-    if (!await ask({ title: "Hide Entry", text: `“${e.name}” and every fact that names it disappear for every reader, including AI agents. Unhide it from the list later.`, confirm: "Hide", danger: true })) return;
+    if (!await ask({ title: "Hide entry", text: `“${e.name}” and every fact that names it disappear for every reader, including AI agents. Unhide it from the list later.`, confirm: "Hide", danger: true })) return;
     await post(`/api/knowledge/${id}/hide`); toast("Hidden"); route();
   });
   const facts = d.facts || [];
@@ -3181,15 +4647,15 @@ function entryView(d, holder) {
         isAdmin() ? h("div", { class: "actions" },
           h("button", { class: "btn sm", onclick: rename }, "Rename"),
           detailLabel ? h("button", { class: "btn sm", onclick: editDetail }, `Edit ${detailLabel}`) : null,
-          e.kind !== "person" ? h("button", { class: "btn sm", onclick: reclassify }, "Fix Kind…") : null,
-          h("button", { class: "btn sm", onclick: merge }, "Merge Into…"),
+          e.kind !== "person" ? h("button", { class: "btn sm", onclick: reclassify }, "Fix kind…") : null,
+          h("button", { class: "btn sm", onclick: merge }, "Merge into…"),
           h("button", { class: "btn sm", onclick: hide }, icon("hidden"), "Hide")) : null)),
     h("div", { class: "reader-section" }, h("dl", { class: "kv" }, [
-      ["Also Written", (e.also_written || []).join(" · ")], ["Email", e.email], ["Title", e.title], ["Meaning", e.meaning], ["Domain", e.domain],
-      ["Display Name", c.name_override ? `${c.name_override} (set by an admin)` : null],
+      ["Also written", (e.also_written || []).join(" · ")], ["Email", e.email], ["Title", e.title], ["Meaning", e.meaning], ["Domain", e.domain],
+      ["Display name", c.name_override ? `${c.name_override} (set by an admin)` : null],
       [`${detailLabel || "Detail"} Set By`, c.detail_override ? "an admin (overrides what emails say)" : null]]
       .filter(([, v]) => v).flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]))),
-    (c.merged_from || []).length ? h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Merged Into This Entry"),
+    (c.merged_from || []).length ? h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Merged into this entry"),
       h("div", { class: "badges" }, c.merged_from.map(m => h("span", { class: "badge outline" }, `#${m.id} ${m.name}`,
         !isAdmin() ? null : h("button", { class: "chip-x", title: "Unmerge", onclick: guard(async () => { await post(`/api/knowledge/${m.id}/unmerge`); toast("Unmerged"); showEntry(id, holder); }) }, icon("x")))))) : null,
     h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Facts"),
@@ -3197,16 +4663,16 @@ function entryView(d, holder) {
         ["Fact", f => `${ROLE_TEXT[f.relation] || nice(f.relation)}${f.role ? ` (${nice(f.role)})` : ""}`],
         ["With", f => h("a", { href: `/knowledge?id=${f.other.entity_id}`, onclick: ev => { ev.preventDefault(); showEntry(f.other.entity_id, holder); } }, f.other.name)],
         ["Support", f => h("div", { class: "badges" }, support(f), f.current === true ? badge("Current", "info") : f.current === false ? badge("Earlier", "outline") : null)],
-        ["Last Said", f => h("span", { class: "nowrap" }, short(f.last_seen))],
+        ["Last said", f => h("span", { class: "nowrap" }, short(f.last_seen))],
         ["Evidence", f => h("span", { class: "muted small" }, f.evidence || "—", " ", h("a", { href: `/read/${encodeURIComponent(f.communication_id)}` }, "email"))]],
-      facts, null, emptyState("No Facts Yet", "Facts appear when emails state who works for whom, who has which role on a property, or who owns it.", "layers"))),
-    (d.related || []).length ? h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Often Mentioned With"),
+      facts, null, emptyState("No facts yet", "Facts appear when emails state who works for whom, who has which role on a property, or who owns it.", "layers"))),
+    (d.related || []).length ? h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Often mentioned with"),
       h("div", { class: "badges" }, d.related.map(r => h("button", { class: "badge outline", type: "button", onclick: () => showEntry(r.entity_id, holder) },
         icon(KIND_ICON[r.kind] || "layers"), `${r.name} · ${num(r.shared_messages)}`)))) : null,
     h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Activity"),
       h("div", { class: "badges" }, Object.keys(labels).length ? Object.entries(labels).map(([k, v]) => badge(`${labelName(k)} ${num(v)}`, k === "project_risk" ? "bad" : "")) : h("span", { class: "muted small" }, "No risks, action items or invoices.")),
       columnChart((d.activity?.by_month || []).map(m => [m.month, m.messages]), h("p", { class: "muted small" }, "No email in the last 12 months."))),
-    h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Latest Emails"),
+    h("div", { class: "reader-section" }, h("div", { class: "section-title" }, "Latest emails"),
       (d.recent_emails || []).length ? h("div", { class: "msg-list" }, d.recent_emails.map(m => msgRow(m, x => { location.href = `/read/${encodeURIComponent(x.communication_id)}`; })))
         : h("p", { class: "muted small" }, "None.")),
     h("div", { class: "reader-section" }, h("p", { class: "muted small", style: "margin:0" }, d.note || "")));
@@ -3374,7 +4840,7 @@ async function connectionsPage() {
   if (!clients[CONN_TAB]) CONN_TAB = d.clients[0] ? d.clients[0].key : "claude";
   select(CONN_TAB);
 
-  const quick = card({ title: "Quick Connect", sub: "Paste one link; each person signs in with their Microsoft 365 account." },
+  const quick = card({ title: "Quick connect", sub: "Paste one link; each person signs in with their Microsoft 365 account." },
     kv(copyRow("MCP server URL", d.mcp_url)),
     d.quick_connect ? h("ol", { class: "howto" },
       step("Claude",
@@ -3397,20 +4863,20 @@ async function connectionsPage() {
         para("A page asks to connect the app to FS Communication Intelligence; click ", b("Continue with Microsoft"),
           " and sign in. Only the people added under Who Can Connect get in; anyone else is refused by Microsoft."))) : null,
     d.quick_connect ? null
-      : note("Quick Connect is off. To turn it on, run bash scripts/azure/8-mcp-broker.sh in Cloud Shell. Until then, use the manual setup below.", "warn"));
+      : note("Quick connect is off. To turn it on, run bash scripts/azure/8-mcp-broker.sh in Cloud Shell. Until then, use the manual setup below.", "warn"));
 
   show(
     pageHead("Connections", "Connect Claude, ChatGPT or Copilot Studio to company email through the MCP server. Each person signs in as themselves and sees only what their access allows."),
     d.missing.length ? note(`Not set up yet: ${d.missing.join(", ")}. Run bash scripts/azure/7-connections-page.sh in Cloud Shell, then reload this page.`, "warn") : null,
     quick,
-    card({ title: "Connector Icon", class: "spaced", sub: "Optional: upload one when adding the connector, if the platform offers an icon." },
+    card({ title: "Connector icon", class: "spaced", sub: "Optional: upload one when adding the connector, if the platform offers an icon." },
       h("div", { class: "icon-downloads" }, [["black", "White on black"], ["white", "Black on white"]].map(([key, label]) =>
         h("div", { class: "icon-dl" },
           h("img", { src: `/connector-icon-${key}.png`, alt: label, width: "64", height: "64" }),
           h("div", {}, h("div", { class: "kv-label" }, label), h("div", { class: "muted small" }, "PNG, 1024 × 1024, under 10 KB")),
           h("a", { class: "btn sm", href: `/connector-icon-${key}.png`, download: `FS-Communication-Intelligence-${key}.png` },
             icon("download"), "Download"))))),
-    card({ title: "Connection Values", class: "spaced", sub: "For the manual setup. The same for every platform. IDs and addresses, not secrets." },
+    card({ title: "Connection values", class: "spaced", sub: "For the manual setup. The same for every platform. IDs and addresses, not secrets." },
       kv(copyRow("MCP server URL", d.mcp_url),
         copyRow("Tenant ID", d.tenant_id),
         copyRow("Authorization URL", d.authorization_url),
@@ -3418,13 +4884,13 @@ async function connectionsPage() {
         copyRow("Scopes", d.scope),
         copyRow("Resource", d.resource, "ChatGPT only"),
         ...d.clients.map(c => copyRow(`${c.title} client ID`, c.client_id, c.app_registration)))),
-    card({ title: "Who Can Connect", class: "spaced" },
+    card({ title: "Who can connect", class: "spaced" },
       para("Each person needs the search role. It lets them search ", b("every enrolled mailbox"),
         ", so keep the list short. Without it, Microsoft refuses the sign-in (AADSTS50105). In Cloud Shell, from the repository folder:"),
       cmdBlock("bash scripts/azure/people.sh add name@finishessolutions.com search"),
       para(h("span", { class: "muted small" }, "bash scripts/azure/people.sh list shows who has access; remove takes it away."))),
-    card({ title: d.quick_connect ? "Manual Setup (Only If Quick Connect Fails)" : "Set Up", sub: "Choose the platform to connect.", class: "spaced" }, picker, heading, body),
-    card({ title: "If It Doesn't Work", class: "spaced" },
+    card({ title: d.quick_connect ? "Manual setup (only if quick connect fails)" : "Set up", sub: "Choose the platform to connect.", class: "spaced" }, picker, heading, body),
+    card({ title: "If it doesn't work", class: "spaced" },
       kv(...[
         ["AADSTS50011", "The platform's callback URL isn't registered. Add it (see the setup step)."],
         ["AADSTS50105", "The person doesn't have the search role. Add it under Who Can Connect."],
@@ -3443,7 +4909,7 @@ async function connectionsPage() {
 
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
 const SHORTCUT = IS_MAC ? "⌘K" : "Ctrl K";
-const WHERE = [["", "Everything"], ["email", "Email Text"], ["documents", "Documents"]];
+const WHERE = [["", "Everything"], ["email", "Email text"], ["documents", "Documents"]];
 const SEARCH_RANGES = [["0", "Any time"], ["1", "Last day"], ["7", "Last week"], ["30", "Last 30 days"],
   ["90", "Last 90 days"], ["365", "Last 12 months"], ["custom", "Custom dates"]];
 const SEARCH_FILTERS = ["in", "mailbox", "sender", "property", "entity", "label", "since_days", "from", "to"];
@@ -3498,7 +4964,7 @@ function excerptEl(e, terms) {
 // recent searches. Lists saved by earlier versions are deleted when the page loads.
 keep.del("recent_searches");
 function searchUrl(q, extra) {
-  const params = new URLSearchParams({ q });
+  const params = new URLSearchParams({ q, mode:"email" });
   for (const [k, v] of Object.entries(extra || {})) if (v) params.set(k, v);
   return "/search?" + params;
 }
@@ -3508,25 +4974,26 @@ function drawTopbar() {
   bar.hidden = false;
   bar.replaceChildren(h("button", { class: "topsearch", type: "button", "aria-keyshortcuts": IS_MAC ? "Meta+K" : "Control+K",
     onclick: () => openPalette() }, icon("search"),
-    h("span", { class: "topsearch-text" }, "Search email and documents"), h("kbd", {}, SHORTCUT)));
+    h("span", { class: "topsearch-text" }, "Search all communications"), h("kbd", {}, SHORTCUT)));
 }
-const canSearch = () => !!token() && !isReader() && isConsole();
+const canSearch = () => !!token() && !isReader() && (isConsole() || scopedOnly());
 
 let paletteOpen = false;
 function openPalette() {
   if (paletteOpen || !canSearch()) return;
   paletteOpen = true;
   const here = pageParams();
-  const onSearchPage = location.pathname === "/search";
+  const onSearchPage = ["/search","/conversations"].includes(location.pathname);
   // type "text": in a search field the first Escape only empties the field.
-  const input = h("input", { class: "pal-input", type: "text", inputmode: "search", enterkeyhint: "search", placeholder: "Search email and documents, or go to a page",
+  const input = h("input", { class: "pal-input", type: "text", inputmode: "search", enterkeyhint: "search", placeholder: "Search all communications or go to a page",
     value: onSearchPage ? here.get("q") || "" : "", autocomplete: "off", spellcheck: "false", "aria-label": "Search",
     role: "combobox", "aria-expanded": "true", "aria-controls": "pal-list" });
-  let where = onSearchPage ? here.get("in") || "" : "";
-  const seg = h("div", { class: "seg pal-where", role: "group", "aria-label": "Search in" }, WHERE.map(([v, t]) =>
+  const options = SOURCE_FILTERS.map(key=>[key,SOURCES[key]]);
+  let where = onSearchPage && options.some(([key])=>key===here.get("source")) ? here.get("source") : "all";
+  const seg = h("div", { class: "seg pal-where", role: "group", "aria-label": "Search in" }, options.map(([v, [t]]) =>
     h("button", { type: "button", class: v === where ? "on" : "", onclick: () => {
       where = v;
-      seg.querySelectorAll("button").forEach((b, i) => b.classList.toggle("on", WHERE[i][0] === v));
+      seg.querySelectorAll("button").forEach((b, i) => b.classList.toggle("on", options[i][0] === v));
       input.focus(); refresh(true);
     } }, t)));
   const list = h("div", { class: "pal-list", id: "pal-list", role: "listbox" });
@@ -3543,7 +5010,7 @@ function openPalette() {
     paletteOpen = false; dlg.close(); dlg.remove();
   }
   function go(path) { close(); navigate(path); }
-  function seeAll() { const q = input.value.trim(); if (q) go(searchUrl(q, { in: where })); }
+  function seeAll() { const q = input.value.trim(); if (q) go(intelligenceSearch(where,{q})); }
   function pick(i) {
     picked = Math.max(0, Math.min(i, items.length - 1));
     items.forEach((it, n) => { it.el.classList.toggle("on", n === picked); it.el.setAttribute("aria-selected", n === picked ? "true" : "false"); });
@@ -3564,27 +5031,23 @@ function openPalette() {
     const heading = text => rows.push(h("div", { class: "pal-label" }, text));
     const pageRow = n => h("button", { type: "button", class: "pal-item pal-page" }, icon(n[2]), h("span", {}, n[1]), h("span", { class: "pal-hint" }, "Go to page"));
     if (!q) {
-      heading("Go To");
+      heading("Go to");
       NAV.filter(Boolean).forEach(n => add(pageRow(n), () => go("/" + n[0])));
     } else {
       const pages = NAV.filter(n => n && n[1].toLowerCase().includes(q.toLowerCase())).slice(0, 4);
-      heading("Email and Documents");
+      heading(sourceTitle(where));
       if (state === "short") rows.push(h("div", { class: "pal-note" }, "Keep typing, or press Enter to search."));
       else if (state === "loading" && !found) rows.push(h("div", { class: "pal-note" }, h("span", { class: "spinner" }), "Searching…"));
       else if (state === "error") rows.push(h("div", { class: "pal-note status-failed" }, found && found.error || "The search failed."));
       else if (found && !found.results.length) rows.push(h("div", { class: "pal-note" },
-        where ? "Nothing found. Try Everything, or other words." : "Nothing found in mail you are authorized to read. Try other words."));
+        "No matches in your access. Try another source or search term."));
       else if (found) {
-        found.results.forEach(r => add(h("button", { type: "button", class: "pal-item pal-result" },
-          h("div", { class: "pal-line" }, h("span", { class: "pal-subject" }, highlight(r.subject || "(no subject)", terms)),
-            h("span", { class: "pal-date" }, short(r.received_at))),
-          h("div", { class: "pal-meta" }, r.sender || "Unknown sender", " · ", r.mailbox),
-          (r.excerpts || []).slice(0, 1).map(e => excerptEl(e, terms))),
-          () => go(searchUrl(q, { in: where, open: r.communication_id }))));
+        found.results.forEach(r => add(h("button", { type:"button", class:"pal-item pal-result" },commLine(r)),
+          () => go(intelligenceSearch(where, {q, open:r.communication_id}))));
       }
       add(h("button", { type: "button", class: "pal-item pal-page" }, icon("search"),
         h("span", {}, "See all results for “", q, "”"), h("span", { class: "pal-hint" }, "Filters and full list")), seeAll);
-      if (pages.length) { heading("Go To"); pages.forEach(n => add(pageRow(n), () => go("/" + n[0]))); }
+      if (pages.length) { heading("Go to"); pages.forEach(n => add(pageRow(n), () => go("/" + n[0]))); }
     }
     list.replaceChildren(...rows);
     list.classList.toggle("busy", state === "loading");
@@ -3596,9 +5059,7 @@ function openPalette() {
     if (ctl) ctl.abort();
     const mine = ctl = new AbortController();
     try {
-      const params = new URLSearchParams({ q, limit: "8" });
-      if (where) params.set("in", where);
-      const d = await api("/api/messages?" + params, { signal: mine.signal });
+      const d = await commFeed(where,q,{},mine.signal)(8);
       if (mine !== ctl) return;
       found = d; state = "done"; picked = 0;
     } catch (e) {
@@ -3648,6 +5109,10 @@ document.addEventListener("keydown", e => {
 
 async function searchPage() {
   const p = pageParams();
+  // Preserve saved email searches, including links from before the mode parameter.
+  if (scopedOnly() || (p.get("mode") !== "email" && !SEARCH_FILTERS.some(key=>p.has(key)))) {
+    return conversationsPage();
+  }
   const query = (p.get("q") || "").trim();
   const custom = p.has("from") || p.has("to");
   const f = {
@@ -3666,7 +5131,7 @@ async function searchPage() {
   const dates = h("span", { class: "date-range", hidden: !custom }, f.from, h("span", { class: "muted small" }, "to"), f.to);
   f.range.addEventListener("change", () => { dates.hidden = f.range.value !== "custom"; });
   function go() {
-    const q = new URLSearchParams();
+    const q = new URLSearchParams({mode:"email"});
     for (const k of ["q", "in", "mailbox", "sender", "property", "entity", "label"]) if (f[k].value.trim()) q.set(k, f[k].value.trim());
     if (f.range.value === "custom") { if (f.from.value) q.set("from", f.from.value); if (f.to.value) q.set("to", f.to.value); }
     else if (f.range.value !== "0") q.set("since_days", f.range.value);
@@ -3676,18 +5141,19 @@ async function searchPage() {
   const results = h("div", { class: "card" });
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
     h("div", {}, h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("mail")),
-      h("div", { class: "empty-title" }, "Select a Result"), h("div", { class: "small" }, "The email, its files and its text appear here.")))));
-  show(pageHead("Search", "Finds words and meaning in the text of emails and of their attached documents, in mail you are authorized to read."),
+      h("div", { class: "empty-title" }, "Select a result"), h("div", { class: "small" }, "The email, its files and its text appear here.")))));
+  show(pageHead("Advanced email search", "Filter email and document text by mailbox, project, label or date.",
+      h("a",{class:"btn",href:intelligenceSearch("all",{q:query})},icon("search"),"Search all sources")),
     card({},
       h("form", { class: "search-form", onsubmit: e => { e.preventDefault(); go(); } },
         h("div", { class: "toolbar" }, searchBox(f.q), h("button", { class: "btn primary", type: "submit" }, "Search")),
         h("div", { class: "toolbar filters" }, h("span", { class: "muted small" }, "Filters"),
           f.in, f.mailbox, f.sender, f.property, f.entity, f.label, f.range, dates,
-          filtered.length ? h("a", { class: "btn sm ghost", href: searchUrl(query) }, icon("x"), "Clear Filters") : null))),
+          filtered.length ? h("a", { class: "btn sm ghost", href: searchUrl(query) }, icon("x"), "Clear filters") : null))),
     h("div", { class: "inbox" }, results, detail),
     note(`Press ${SHORTCUT} on any page to search. A search returns its 25 best matches; add filters to narrow it. Restricted, held and bulk mail is never searched.`));
   if (!query) {
-    results.replaceChildren(emptyState("Search Email and Documents",
+    results.replaceChildren(emptyState("Search email and documents",
       "Type words, a name, an invoice number or a question. Documents are the files attached to emails whose text could be read.", "search"));
     f.q.focus();
     return;
@@ -3706,10 +5172,10 @@ async function searchPage() {
     return el;
   });
   results.replaceChildren(
-    h("div", { class: "card-head" }, h("h2", {}, "Best Matches"),
+    h("div", { class: "card-head" }, h("h2", {}, "Best matches"),
       h("span", { class: "muted small" }, d.results.length ? `${num(d.results.length)} emails · ${num(passages)} matching passages` : "")),
     d.results.length ? h("div", { class: "msg-list" }, rows)
-      : emptyState("Nothing Found", filtered.length ? "Try fewer filters, a wider date range or other words." : "Try other words. Only published mail you are authorized to read is searched.", "search"));
+      : emptyState("Nothing found", filtered.length ? "Try fewer filters, a wider date range or other words." : "Try other words. Only published mail you are authorized to read is searched.", "search"));
   if (open) showMessage(open, detail);
   const on = results.querySelector(".msg.on");
   if (on) on.scrollIntoView({ block: "nearest" });
@@ -3718,46 +5184,174 @@ async function searchPage() {
 // ---------- router -----------------------------------------------------------
 
 // The fourth entry marks a page for console admins only; console viewers do not see it.
+// The detailed email tools keep their saved URLs and specialized filters.
+const LIBRARY = {
+  actionable:["Action items","Suggested follow-ups and approval requests from email and new Teams, Dialpad and Fireflies records. Open a record to verify the request."],
+  files:["Files","Email and Teams attachments, Dialpad media and transcript exports. Open the conversation to preview or download a file."],
+  risks:["Risks","Project risks from authorized email and new Teams, Dialpad and Fireflies records."],
+  knowledge:["Knowledge","Properties, organizations, senders, participants and meeting titles in the records you can read."],
+  reports:["Reports","Indexed communications, attachments and AI labels across your sources."],
+  review:["Label review","Check labels against the original communication. The queue excludes search-only history."],
+};
+function mediumName(row) {
+  return row.provider==="dialpad"?(row.kind==="call"?"Call":"Text"):row.provider==="teams"?(row.kind==="channel_message"?"Channel":"Chat"):row.provider==="fireflies"?"Meeting":"Email";
+}
+async function sharedPage(section) {
+  const [title,sub]=LIBRARY[section], p=pageParams();
+  const days=Number(p.get("period"))||30, q=p.get("search")||"";
+  const source=SOURCE_FILTERS.includes(p.get("collection"))?p.get("collection"):"all";
+  const link=changes=>"/"+section+"?"+new URLSearchParams({collection:source,period:days,search:q,...changes});
+  const filters=sourceFilters(source, key=>link({collection:key}));
+  const range=h("select",{"aria-label":"Date range",onchange:()=>navigate(link({period:range.value}))},
+    [7,30,90,365].map(d=>h("option",{value:d,selected:days===d},"Last "+d+" days")));
+  const input=h("input",{type:"search","aria-label":"Search "+title,value:q,placeholder:"Search "+title.toLowerCase()});
+  const box=h("section",{class:"ci-collection","aria-live":"polite"},h("div",{class:"empty"},"Loading…"));
+  const download=h("button",{class:"btn",type:"button",disabled:true},icon("download"),"Export CSV");
+  const legacy=source==="email" && isConsole()?h("a",{class:"btn",href:"/"+section+"?mode=email"},
+    icon("mail"),({actionable:"Email actions by person",knowledge:"Email knowledge map",files:"Email file browser",risks:"Email risk dashboard",reports:"Email report builder",review:"Email review tools"})[section]):null;
+  show(pageHead(title,sub,legacy),filters,
+    h("form",{class:"ci-search",onsubmit:e=>{e.preventDefault();navigate(link({search:input.value.trim()}));}},
+      section==="reports"?null:[h("label",{},icon("search"),input),h("button",{type:"submit",class:"btn primary"},"Search")],
+      range,section==="reports"?download:null),
+    section==="risks"?h("p",{class:"muted small"},"Only records you can open are listed. ",h("a",{href:commLink("risks")},"View limited risk access")):null,
+    section==="reports"?note("Counts include authorized records. Matching copies of a meeting with the same decisions count once. The 30-day backfill is search-only. A zero means no matching published records for your access and date range."):null,
+    box);
+  const fetchRows=offset=>api("/api/conversations?"+new URLSearchParams({view:"shared",section,source,days,q,offset,limit:25}));
+  const first=await fetchRows(0);
+  const open=r=>h("a",{href:commLink(r.provider,{id:r.communication_id})},section==="knowledge"?"View evidence":"Open");
+  const from=r=>r.provider==="dialpad"?dialpadTag(r):commTag(r.provider);
+  function judge(r) {
+    const select=h("select",{"aria-label":"Label to review"},LABELS.map(x=>h("option",{value:x.name},labelName(x.name))));
+    select.value=r.labels?.[0] || r.uncertain?.[0] || select.value;
+    const state=h("span",{class:"muted small","aria-live":"polite"});
+    function paint(){
+      const v=r.answers?.[select.value];
+      state.textContent="AI "+(r.labels.includes(select.value)?"yes":r.uncertain?.includes(select.value)?"uncertain":"no")+
+        (v==null?" · Unreviewed":v?" · You marked yes":" · You marked no");
+    }
+    select.onchange=paint;paint();
+    const buttons=[["Yes",true],["No",false],["Clear",null]].map(([caption,value])=>h("button",{class:"btn sm",type:"button",
+      onclick:guard(async()=>{
+        const saved=await post("/api/feedback/"+r.communication_id+"?source="+r.provider,{labels:{[select.value]:value}},"PUT");
+        r.answers=saved.labels;paint();toast("Review saved");
+      })},caption));
+    return h("div",{class:"ci-judge"},select,state,h("div",{class:"actions"},buttons));
+  }
+  const cols=section==="reports"?[
+    ["Source",r=>sourceTitle(r.provider)],["Type",mediumName],["Indexed",r=>num(r.records),"num"],
+    ["Labeled",r=>num(r.classified),"num"],["Actions",r=>num(r.actions),"num"],["Risks",r=>num(r.risks),"num"],["Files",r=>num(r.files),"num"],["Latest",r=>short(r.latest)]
+  ]:section==="actionable"?[
+    ["Source",from],["Sent",r=>short(r.occurred_at)],
+    ["Suggested action",r=>h("div",{class:"ci-report-text"},
+      h("strong",{},r.labels.includes("approval_required")?"Approval requested":"Follow-up"),
+      h("p",{},r.action_text||r.summary||r.title),h("div",{class:"muted small"},r.sender))],
+    ["For",r=>h("span",{class:"ci-action-for"},(r.action_for||[]).join(", ")||"Unspecified")],
+    ["Due",r=>r.due_text||"—"],["",open]
+  ]:section==="knowledge"?[
+    ["Entry",r=>r.name],["Type",r=>r.category],["Sources",r=>r.sources.map(sourceTitle).join(", ")],
+    ["Records",r=>num(r.mentions),"num"],["Latest",r=>short(r.latest)],["",open]
+  ]:section==="files"?[
+    ["File",r=>h("a",{href:commLink(r.provider,{id:r.communication_id})},r.name)],["Source",from],["From",r=>r.sender],["Context",r=>r.title],["Sent",r=>short(r.occurred_at)],["",open]
+  ]:[
+    ["Source",from],["Sent",r=>short(r.occurred_at)],
+    ["Communication",r=>h("div",{class:"ci-report-text"},h("strong",{},r.title||mediumName(r)),h("div",{class:"muted small"},r.sender),
+      h("p",{},(section==="risks"?r.risk_text:null)||r.summary||"Open the communication to review."))],
+    section==="review"?["Review",judge]:["Properties",r=>(r.properties||[]).join(", ")],["",open]
+  ];
+  if(section==="reports" && first.rows.length){
+    download.disabled=false;
+    download.onclick=guard(async()=>{
+      const fresh=await fetchRows(0);
+      const fields=["provider","kind","records","classified","actions","risks","files","latest"];
+      const csv=[fields.join(","),...fresh.rows.map(r=>fields.map(k=>String(r[k]??"")).join(","))].join("\r\n");
+      const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
+      const a=h("a",{href:url,download:"communications-"+source+"-"+days+"-days.csv"});
+      document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+    });
+  }
+  const why=source==="fireflies" && ["actionable","risks","review"].includes(section) ?
+    ["Only new meetings are classified. ",h("a",{href:intelligenceSearch("fireflies",{q})},"Search Fireflies meetings")] :
+    "Try another date range or source.";
+  box.replaceChildren(card({flush:true},pagedTable(cols,first,fetchRows,emptyState("No matching records",why,"inbox"))));
+}
+
 const NAV_ALL = [
-  ["overview", "Overview", "overview"], ["schedule", "Schedule & Runs", "clock", true], ["costs", "Costs", "dollar", true],
-  ["mailboxes", "Mailboxes", "inbox", true],
+  ["conversations","All sources","inbox"], ["conversations?source=email","Email","mail"],
+  ["conversations?source=teams","Teams","bubble"], ["conversations?source=dialpad","Dialpad","phone"],
+  ["conversations?source=fireflies","Fireflies","video"],
   null,
-  ["search", "Search", "search"], ["messages", "Messages", "mail"], ["files", "Files", "folder"], ["actionable", "Action Items", "check"], ["unpublished", "Not Published", "hidden", true],
+  ["search","Search","search"], ["files","Files","folder"],
+  ["actionable","Action items","check"], ["risks","Risks","alert"], ["knowledge","Knowledge","layers"],
+  ["reports","Reports","report"], ["review","Label review","review",true],
   null,
-  ["risks", "Risk Analysis", "alert"], ["knowledge", "Knowledge", "layers"], ["reports", "Reports", "report"],
-  ["review", "Label Review", "review", true],
+  ["overview","Overview","overview"], ["schedule","Schedule & runs","clock",true], ["costs","Costs","dollar",true],
+  ["activity","Activity","shield",true],
   null,
-  ["lab", "Lab", "lab", true], ["connections", "Connections", "plug"], ["people", "People", "users", true],
-  ["activity", "Activity", "shield", true],
+  ["pipeline","Email processing","zap"], ["messages","Email archive","mail"], ["mailboxes","Mailboxes","inbox",true], ["unpublished","Unpublished email","hidden",true],
+  null,
+  ["people","People & access","users",true], ["connections","Connections","plug"], ["lab","Lab","lab",true],
 ];
 const ADMIN_PAGES = new Set(NAV_ALL.filter(n => n && n[3]).map(n => n[0]).concat("check"));
 // The pages this person may open, recomputed after sign-in (roles come from the token).
 let NAV = NAV_ALL;
-const visibleNav = () => (isAdmin() ? NAV_ALL : NAV_ALL.filter(n => !n || !n[3]));
-const NAV_GROUPS = ["Operations", "Mail", "Insights", "Tools"];
-const PAGES = { overview, schedule: schedulePage, costs: costsPage, mailboxes: mailboxesPage, messages: messagesPage, search: searchPage, files: filesPage,
+const scopedOnly = () => !isConsole() && tokenRoles().includes("Communications.Reader.Scoped");
+const scopedPage = name => name==="search" || name==="conversations" || Object.hasOwn(LIBRARY,name);
+const visibleNav = () => NAV_ALL.filter(n => !n || (
+  (!n[3] || isAdmin()) && (!scopedOnly() || scopedPage(n[0].split("?")[0]))));
+const NAV_GROUPS = ["Sources", "Intelligence", "Operations", "Email tools", "Settings"];
+const PAGES = { conversations: conversationsPage, overview, pipeline: pipelinePage, schedule: schedulePage, costs: costsPage, mailboxes: mailboxesPage, messages: messagesPage, search: searchPage, files: filesPage,
   actionable: actionablePage, unpublished: unpublishedPage, lab: labPage, connections: connectionsPage,
   risks: risksPage, knowledge: knowledgePage, reports: reportsPage, review: reviewPage, check: reviewPage, read: readerPage,
   people: peoplePage, activity: activityPage };
 
+const menuButton = document.getElementById("nav-toggle");
+function setMainMenu(open) {
+  menuButton.setAttribute("aria-expanded",String(open));
+  menuButton.textContent = open ? "Close" : "Menu";
+}
+menuButton.addEventListener("click",()=>setMainMenu(menuButton.getAttribute("aria-expanded")!=="true"));
+document.addEventListener("keydown",e=>{
+  if (e.key==="Escape" && menuButton.getAttribute("aria-expanded")==="true") {
+    setMainMenu(false);
+    menuButton.focus();
+  }
+});
+for (const event of ["click","focusin"]) document.addEventListener(event,e=>{
+  if (menuButton.getAttribute("aria-expanded")==="true" && !e.target.closest(".side")) setMainMenu(false);
+});
 function drawNav() {
   NAV = visibleNav();
   const nav = document.getElementById("tabs");
   let group = 0;
-  const items = [h("div", { class: "nav-label" }, NAV_GROUPS[0])];
+  const items = [];
+  let startGroup = true;
   for (const n of NAV) {
-    if (!n) { items.push(h("div", { class: "nav-label" }, NAV_GROUPS[++group])); continue; }
+    if (!n) { group++; startGroup = true; continue; }
+    if (startGroup) items.push(h("div", { class:"nav-label" }, NAV_GROUPS[group]));
+    startGroup = false;
     items.push(h("a", { href: "/" + n[0] }, icon(n[2]), n[1]));
   }
   nav.replaceChildren(...items);
 }
 
 async function route() {
+  setMainMenu(false);
   current.ctl.abort();
   const mine = current = { path: location.pathname + location.search, ctl: new AbortController(), shown: false, done: false };
-  const name = location.pathname.split("/")[1] || "overview";
-  const navName = name === "check" ? "review" : name; // "Label check" became Label Review
-  document.querySelectorAll(".nav a").forEach(a => a.classList.toggle("active", a.getAttribute("href") === "/" + navName));
+  const requestedPage=location.pathname.split("/")[1]||"conversations";
+  const name = scopedOnly() && !isReader() && !scopedPage(requestedPage) ? "conversations" : requestedPage;
+  const source = pageParams().get("source");
+  const navName = name === "conversations"
+    ? (source==="risks" ? "risks" : commLink(SOURCE_FILTERS.includes(source)?source:"all").slice(1))
+    : name === "check" ? "review" : name;
+  document.querySelectorAll(".nav a").forEach(a => {
+    const active=a.getAttribute("href")==="/"+navName;
+    a.classList.toggle("active",active);
+    if (active) {
+      a.setAttribute("aria-current","page");
+      if (matchMedia("(min-width: 901px)").matches) a.scrollIntoView({block:"nearest"});
+    } else a.removeAttribute("aria-current");
+  });
   // A page still waiting after a moment shows that it is loading instead of leaving the last page up.
   const entry = NAV_ALL.find(n => n && n[0] === navName);
   const slow = setTimeout(() => {
@@ -3767,12 +5361,13 @@ async function route() {
     }
   }, 150);
   try {
-    if (ADMIN_PAGES.has(name) && !isAdmin()) adminOnlyPage(entry ? entry[1] : "This Page");
+    if (ADMIN_PAGES.has(name) && !isAdmin()) adminOnlyPage(entry ? entry[1] : "This page");
+    else if(Object.hasOwn(LIBRARY,name) && (scopedOnly() || !location.search || pageParams().has("collection"))) await sharedPage(name);
     else await (PAGES[name] || overview)();
   }
   catch (e) {
     if (mine === current && !aborted(e) && e.message !== "signing in") {
-      show(pageHead("Something Went Wrong", null), card({}, h("p", { class: "status-failed", style: "margin:0" }, e.message)));
+      show(pageHead("Something went wrong", null), card({}, h("p", { class: "status-failed", style: "margin:0" }, e.message)));
     }
   } finally {
     clearTimeout(slow);
@@ -3782,8 +5377,8 @@ async function route() {
 
 // A console viewer who follows a link to an admin page sees why it does not open.
 function adminOnlyPage(title) {
-  show(pageHead(title, null), card({}, emptyState("Console Admins Only",
-    "Your console access is view-only: you can read mail, action items, risks, knowledge and reports. Ask a console admin if you need to change settings.", "shield")));
+  show(pageHead(title, null), card({}, emptyState("Console admins only",
+    "Your console access lets you read authorized communications and shared intelligence. Ask a console admin if you need to change settings.", "shield")));
 }
 
 // For links opened inside an app's own browser (ChatGPT, Teams...), which has no
@@ -3798,7 +5393,7 @@ function openElsewhere() {
       h("button", { class: "btn sm", type: "button", onclick: async () => {
         try { await navigator.clipboard.writeText(url); toast("Link copied"); }
         catch { box.focus(); box.select(); toast("Press Copy on the selected link"); }
-      } }, icon("copy"), "Copy Link")));
+      } }, icon("copy"), "Copy link")));
 }
 
 async function render() {
@@ -3820,10 +5415,10 @@ async function render() {
       h("h1", {}, "FS Communication Intelligence"),
       h("p", {}, isReader()
         ? "Sign in with your Finishes Solutions account to read this email. Only people given access can open it."
-        : "Sign in with your Finishes Solutions account. Only people given console access get in."),
+        : "Sign in with your Finishes Solutions account to see the communications you can access."),
       signInNote ? h("p", { class: "status-failed small" }, signInNote) : null,
       h("button", { class: "btn primary lg block", onclick: () => signIn() },
-        h("span", { class: "ms-logo" }, h("span"), h("span"), h("span"), h("span")), "Sign In with Microsoft"),
+        h("span", { class: "ms-logo" }, h("span"), h("span"), h("span"), h("span")), "Sign in with Microsoft"),
       isReader() ? openElsewhere() : null)));
     return;
   }
@@ -3838,7 +5433,7 @@ async function render() {
       `${nice(CFG.environment)} environment`) : "",
     labelModeSwitch(),
     h("div", { class: "who" }, h("span", { class: "avatar" }, initials(name)),
-      h("div", { class: "who-text", style: "min-width:0" }, h("div", { class: "who-name" }, name), h("div", { class: "who-role" }, isAdmin() ? "Console admin" : "Console viewer")),
+      h("div", { class: "who-text", style: "min-width:0" }, h("div", { class: "who-name" }, name), h("div", { class: "who-role" }, isAdmin() ? "Console admin" : scopedOnly() ? "Scoped reader" : "Console viewer")),
       h("button", { class: "btn sm ghost", title: "Sign out", "aria-label": "Sign out", onclick: signOut }, icon("logout"))));
   // The label list rarely changes: the copy kept from the last visit is used at once
   // and refreshed in the background, so the page's own data is not kept waiting.

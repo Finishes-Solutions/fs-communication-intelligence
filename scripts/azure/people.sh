@@ -6,6 +6,7 @@
 #   bash scripts/azure/people.sh add someone@finishessolutions.com            # console + search
 #   bash scripts/azure/people.sh add someone@finishessolutions.com console    # admin console only
 #   bash scripts/azure/people.sh add someone@finishessolutions.com viewer     # view-only console (add search to see mail)
+#   bash scripts/azure/people.sh add someone@finishessolutions.com scoped     # assign content separately in People
 #   bash scripts/azure/people.sh add someone@finishessolutions.com search     # Claude/ChatGPT/Copilot only
 #   bash scripts/azure/people.sh add someone@finishessolutions.com files      # open email/file links, no console
 #   bash scripts/azure/people.sh add svc_amp@finishessolutions.com risks      # project risks only, no links
@@ -21,6 +22,8 @@
 #   search too (that is every enrolled mailbox), or the console shows no mail.
 #   search  = Communications.Reader.All: searching every enrolled mailbox from
 #             Claude, ChatGPT or Copilot.
+#   scoped  = Communications.Reader.Scoped: app entry with explicit source grants.
+#             Saving a personal policy replaces group and legacy content grants.
 #   files   = Communications.Files: opening the read-only email page that links in
 #             MCP results and on monday boards point to, and downloading its files,
 #             without the console. Which emails open still follows the person's
@@ -50,6 +53,7 @@ API_SP="$(az ad sp list --filter "appId eq '$API_APP_ID'" --query "[0].id" -o ts
 role_id() { az ad app show --id "$API_APP_ID" --query "appRoles[?value=='$1'].id | [0]" -o tsv; }
 ADMIN_ROLE="$(role_id Communications.Admin)"
 READER_ROLE="$(role_id Communications.Reader.All)"
+SCOPED_ROLE="$(role_id Communications.Reader.Scoped)"
 FILES_ROLE="$(role_id Communications.Files)"
 RISKS_ROLE="$(role_id Communications.Reader.Risks)"
 VIEWER_ROLE="$(role_id Communications.Viewer)"
@@ -67,6 +71,10 @@ roles.append({"id": str(uuid.uuid4()), "value": os.environ["VALUE"],
 print(json.dumps({"appRoles": roles}))')" >/dev/null
   echo "  added the $1 role"
 }
+if [ -z "$SCOPED_ROLE" ] && [ "$action" = "add" ] && [ "$which" = "scoped" ]; then
+  add_role Communications.Reader.Scoped "Communication Intelligence" "Enter the app with individually assigned source permissions."
+  SCOPED_ROLE="$(role_id Communications.Reader.Scoped)"
+fi
 if [ -z "$FILES_ROLE" ] && [ "$action" = "add" ] && [ "${3:-}" = "files" ]; then
   add_role Communications.Files "Communications Files (open links)" \
     "Open emails and download their files from links, without the admin console."
@@ -85,10 +93,11 @@ if [ -z "$VIEWER_ROLE" ] && [ "$action" = "add" ] && [ "${3:-}" = "viewer" ]; th
 fi
 
 if [ "$action" = "list" ]; then
-  graph GET "servicePrincipals/$API_SP/appRoleAssignedTo?\$top=999" | ADMIN_ROLE="$ADMIN_ROLE" READER_ROLE="$READER_ROLE" FILES_ROLE="$FILES_ROLE" RISKS_ROLE="$RISKS_ROLE" VIEWER_ROLE="$VIEWER_ROLE" python3 -c '
+  graph GET "servicePrincipals/$API_SP/appRoleAssignedTo?\$top=999" | ADMIN_ROLE="$ADMIN_ROLE" READER_ROLE="$READER_ROLE" SCOPED_ROLE="$SCOPED_ROLE" FILES_ROLE="$FILES_ROLE" RISKS_ROLE="$RISKS_ROLE" VIEWER_ROLE="$VIEWER_ROLE" python3 -c '
 import json, os, sys
 names = {os.environ["ADMIN_ROLE"]: "console (Communications.Admin)",
          os.environ["READER_ROLE"]: "search (Communications.Reader.All)",
+         os.environ["SCOPED_ROLE"] or "----": "scoped (Communications.Reader.Scoped)",
          os.environ["FILES_ROLE"] or "-": "files (Communications.Files)",
          os.environ["RISKS_ROLE"] or "--": "risks (Communications.Reader.Risks)",
          os.environ["VIEWER_ROLE"] or "---": "viewer (Communications.Viewer)"}
@@ -100,8 +109,9 @@ print(f"{len(rows)} assignment(s)")'
   exit 0
 fi
 
-[ -n "$upn" ] || { echo "usage: people.sh add|remove someone@finishessolutions.com [console|viewer|search|files|risks|both]" >&2; exit 2; }
+[ -n "$upn" ] || { echo "usage: people.sh add|remove someone@finishessolutions.com [console|viewer|scoped|search|files|risks|both]" >&2; exit 2; }
 case "$which" in
+  scoped) roles="${SCOPED_ROLE:?Create the scoped role first}" ;;
   console) roles="$ADMIN_ROLE" ;;
   search) roles="$READER_ROLE" ;;
   files) roles="$FILES_ROLE"
@@ -124,6 +134,7 @@ for a in json.load(sys.stdin)["value"]:
 for role in $roles; do
   # if/elif, not case inside $(...): macOS bash 3.2 cannot parse a case there.
   if [ "$role" = "$ADMIN_ROLE" ]; then label=console
+  elif [ "$role" = "$SCOPED_ROLE" ]; then label=scoped
   elif [ "$role" = "$FILES_ROLE" ]; then label=files
   elif [ "$role" = "$RISKS_ROLE" ]; then label=risks
   elif [ "$role" = "$VIEWER_ROLE" ]; then label=viewer

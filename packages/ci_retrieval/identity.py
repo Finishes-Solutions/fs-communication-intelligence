@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from ci_core.settings import AuthMode, Settings
 
 READER_ALL = "Communications.Reader.All"
+READER_SCOPED = "Communications.Reader.Scoped"
 READER_OWN = "Communications.Reader.Own"
 # Risk-only access (Matthew, 2026-11-13): project-risk emails from every enrolled
 # mailbox, through the risk tools only, showing only the fields chosen for the
@@ -43,6 +44,8 @@ class Principal:
     oid: str
     upn: str | None
     roles: tuple[str, ...] = ()
+    mcp_tool: str | None = None
+    mcp_rules: str | None = None
 
     @property
     def own_mailbox(self) -> str | None:

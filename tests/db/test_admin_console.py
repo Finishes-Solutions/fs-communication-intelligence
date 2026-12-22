@@ -193,7 +193,7 @@ def test_page_and_sign_in_config_are_public_and_locked_down(client: TestClient) 
     assert page.headers["x-content-type-options"] == "nosniff"
     # Every console page is a plain path serving the same locked-down page.
     pages = ("/overview", "/reports", "/messages?q=invoice", "/review", "/check", "/people")
-    for path in (*pages, "/read/0b5a5d6e-0000-4000-8000-000000000001?file=ab"):
+    for path in (*pages, "/pipeline", "/read/0b5a5d6e-0000-4000-8000-000000000001?file=ab"):
         same = client.get(path)
         assert same.status_code == 200 and same.text == page.text, path
         assert same.headers["content-security-policy"] == csp
@@ -224,6 +224,18 @@ def test_overview_counts(client: TestClient) -> None:
     assert dates["oldest_at"] and dates["latest_at"]
     assert dates["oldest_at"] <= dates["latest_at"]
     assert data["counts_as_of"] is None  # nothing stored yet: counted live
+    assert "email" in data["enabled_providers"]
+    assert isinstance(data["source_activity"], list)
+    assert isinstance(data["source_schedules"], list)
+    viewer = auth(oid="viewer-oid", roles=[READER_ALL, VIEWER_ROLE])
+    public = client.get("/api/overview", headers=viewer).json()
+    assert "versions" in public
+    assert not {
+        "conversation_coverage",
+        "source_activity",
+        "source_schedules",
+        "enabled_providers",
+    }.intersection(public)
 
 
 def test_overview_says_when_stored_counts_were_taken(
@@ -1468,6 +1480,8 @@ def test_long_lists_load_a_page_at_a_time(client: TestClient, database_ready: st
 # access to mail, action items, risks and reports; run timing, scope, people,
 # costs, label answers and the Lab stay with console admins).
 VIEWER_CALLS = {
+    ("GET", "/api/conversations"),
+    ("POST", "/api/conversations/summary"),  # read-only summary of an authorized published call
     ("GET", "/api/overview"),
     ("GET", "/api/labels"),
     ("GET", "/api/connections"),
@@ -1818,3 +1832,242 @@ def test_people_page_lists_direct_database_grants(client: TestClient, database_r
     assert client.get("/api/messages?since_days=0", headers=svc).json()["results"] == []
     revoked = latest_audit(database_ready, "grant_revoke")
     assert revoked is not None and revoked["details"] == {"principal": "svc-oid"}
+
+
+def test_scoped_entry_grants_and_revocation(client: TestClient) -> None:
+    reader = "cc71c05b-c326-4903-b655-43a7f9897b53"
+    headers = auth(oid=reader, roles=["Communications.Reader.Scoped"])
+    endpoint = "/api/conversations?source=email"
+    assert not client.get(endpoint, headers=headers).json()["results"]
+    assert client.get("/api/reader-policies", headers=headers).status_code == 403
+    data = {
+        "name": "Scoped reader",
+        "members": [reader],
+        "policy_key": "person:" + reader,
+        "grants": [
+            {
+                "source": "email",
+                "mode": "account",
+                "values": ["pat.example@finishessolutions.example"],
+            }
+        ],
+        "revision": 0,
+    }
+    assert client.post("/api/reader-policies", json=data, headers=headers).status_code == 403
+    assert client.post("/api/reader-policies", json=data, headers=auth()).status_code == 200
+    rows = client.get(endpoint, headers=headers).json()["results"]
+    assert {r["mailbox"] for r in rows} == {"pat.example@finishessolutions.example"}
+    path = "/api/messages/" + rows[0]["communication_id"]
+    assert client.get(path, headers=headers).status_code == 200
+    revoke = {**data, "revision": 1, "grants": []}
+    assert client.post("/api/reader-policies", json=revoke, headers=auth()).status_code == 200
+    assert client.get(path, headers=headers).status_code == 404
+
+
+def test_conversation_files_activity_and_mcp_link_revocation(
+    client: TestClient, database_ready: str, files: DirectoryStore
+) -> None:
+    from uuid import uuid4
+
+    import httpx
+
+    from ci_conversations.files import capture
+    from ci_conversations.pipeline import Item, Line, ingest, source
+    from ci_conversations.sync import activate
+    from ci_retrieval.identity import READER_SCOPED, Principal
+
+    now = datetime.now(UTC)
+    oid = str(uuid4())
+    reader = Principal(oid, "reader@example.org", (READER_SCOPED,), mcp_tool="get_file")
+    headers = auth(oid=oid, roles=[READER_SCOPED], preferred_username=reader.upn)
+    with connect(dbname=database_ready, role="ci_operator") as c:
+        activate(c, "dialpad", "test-company", "actor", now)
+    with connect(dbname=database_ready, role="ci_ingest") as c, httpx.Client() as http:
+        item = Item(
+            "call:abc",
+            "call",
+            "dialpad_user",
+            "line",
+            "Line",
+            now,
+            now,
+            "Dialpad call",
+            ("reader@example.org",),
+            True,
+            (Line("The drain is finished.", "Morgan", 4000),),
+        )
+        ingest(
+            c,
+            Backends(FakeScreener(), FakeClassifier(), FakeEmbedder()),
+            "dialpad",
+            "test-company",
+            item,
+        )
+        cid = source(c, "dialpad", "test-company")["connection_id"]
+        assert capture(c, files, cid, http) == {"stored": 1}
+    rules = {
+        "policy_key": "person:" + oid,
+        "name": "Reader",
+        "members": [oid],
+        "revision": 0,
+        "grants": [{"source": "dialpad", "mode": "own"}],
+    }
+
+    def grant(data: dict[str, Any]) -> None:
+        assert client.post("/api/reader-policies", json=data, headers=auth()).status_code == 200
+
+    grant(rules)
+    grant(dict(rules, channel="mcp", tools=["get_file"]))
+    results = client.get("/api/conversations?source=dialpad", headers=headers).json()["results"]
+    ident = results[0]["communication_id"]
+    log = client.get("/api/activity?provider=dialpad&person=" + oid, headers=auth()).json()[
+        "events"
+    ]
+    assert log and log[0]["providers"] == ["dialpad"]
+    assert not client.get("/api/activity?provider=teams&person=" + oid, headers=auth()).json()[
+        "events"
+    ]
+    audit_url = "/api/activity/" + str(log[0]["id"])
+    assert client.get(audit_url, headers=headers).status_code == 403
+    assert not client.get(audit_url, headers=auth()).json()["conversations"]
+    assert (
+        client.get(
+            audit_url,
+            headers=auth(oid=oid, roles=[READER_SCOPED, ADMIN_ROLE], preferred_username=reader.upn),
+        ).json()["conversations"][0]["communication_id"]
+        == ident
+    )
+    listing = client.get("/api/conversations?view=files&id=" + ident, headers=headers).json()
+    digest = listing["attachments"][0]["file_id"]
+    url = f"/api/messages/{ident}/files/{digest}"
+    assert b"The drain is finished." in client.get(url, headers=headers).content
+    assert client.get(url + "/preview", headers=headers).status_code == 200
+    signed = download_link(database_ready, reader, "file", ident, digest)
+    assert client.get(signed).status_code == 200
+    grant(dict(rules, channel="mcp", tools=[], revision=1))
+    assert client.get(signed).status_code == 404
+    assert client.get(url, headers=headers).status_code == 200
+    from dataclasses import replace
+
+    with connect(dbname=database_ready, role="ci_ingest") as c:
+        post = replace(
+            item,
+            native_id="sms:thread",
+            kind="chat_message",
+            lines=(Line("Verify the drain."),),
+            details={"sender": {"name": "Morgan"}, "files": ["Plan.pdf"]},
+        )
+        ingest(
+            c,
+            Backends(FakeScreener(), FakeClassifier(), FakeEmbedder()),
+            "dialpad",
+            "test-company",
+            post,
+        )
+    inbox = client.get(
+        "/api/conversations?source=dialpad&kind=chat_message", headers=headers
+    ).json()["results"]
+    base = "/api/conversations?id=" + inbox[0]["communication_id"] + "&view=thread_"
+    stats = client.get(base + "analytics&zone=America%2FChicago", headers=headers).json()
+    assert stats["results"][0]["authors"][0]["sent"] == 1
+    assert client.get(base + "analytics&zone=unknown", headers=headers).status_code == 400
+    assert client.get(base + "files&q=Plan", headers=headers).json()["total"] == 1
+    assert client.get(base + "search&q=Drain", headers=headers).json()["total"] == 1
+    events = client.get("/api/activity?provider=dialpad&person=" + oid, headers=auth()).json()
+    assert {"thread_analytics", "search_thread", "browse_thread_files"} <= {
+        e["action"] for e in events["events"]
+    }
+    grant(dict(rules, revision=1, grants=[]))
+    assert client.get(url, headers=headers).status_code == 404
+    assert client.get(url + "/preview", headers=headers).status_code == 404
+    for tab in ("search", "files", "analytics"):
+        assert not client.get(base + tab, headers=headers).json()["results"]
+
+
+def test_fireflies_meeting_reader_and_review(client: TestClient, database_ready: str) -> None:
+    from uuid import uuid4
+
+    from ci_conversations.pipeline import ingest
+    from ci_conversations.providers import meeting_item
+    from ci_conversations.sync import activate
+    from ci_fireflies.api import FirefliesUser
+    from ci_retrieval.identity import READER_SCOPED
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    oid = str(uuid4())
+    address = "director@site.example"
+    headers = auth(oid=oid, roles=[ADMIN_ROLE, READER_SCOPED], preferred_username=address)
+    only_reader = auth(oid=oid, roles=[READER_SCOPED], preferred_username=address)
+    with connect(dbname=database_ready, role="ci_operator") as c:
+        activate(c, "fireflies", "company-meetings", "actor", now)
+    meeting = meeting_item(
+        {
+            "id": "staff-1",
+            "title": "Design meeting",
+            "date": int(now.timestamp() * 1000),
+            "organizer_email": address,
+            "duration": 10,
+            "sentences": [
+                {
+                    "speaker_id": 0,
+                    "speaker_name": "Pat",
+                    "start_time": 0,
+                    "end_time": 2,
+                    "text": "Please review this.",
+                }
+            ],
+            "summary": {"overview": "A project delay. Please review the schedule."},
+        },
+        {address: FirefliesUser("u1", address, "Pat", True)},
+    )
+    assert meeting
+    with connect(dbname=database_ready, role="ci_ingest") as c:
+        ingest(
+            c,
+            Backends(FakeScreener(), FakeClassifier(), FakeEmbedder()),
+            "fireflies",
+            "company-meetings",
+            meeting,
+        )
+    policy = {
+        "policy_key": "person:" + oid,
+        "name": "Lead",
+        "members": [oid],
+        "revision": 0,
+        "grants": [{"source": "fireflies", "mode": "own"}],
+    }
+    assert client.post("/api/reader-policies", json=policy, headers=auth()).status_code == 200
+    base = "/api/conversations?view=shared&source=fireflies&section="
+    assert client.get(base + "review", headers=only_reader).status_code == 403
+    ident = client.get(base + "actionable", headers=only_reader).json()["rows"][0][
+        "communication_id"
+    ]
+    reader = "/api/conversations?view=meeting&id=" + ident
+    result = client.get(reader, headers=only_reader).json()["results"][0]
+    assert result["speakers"][0]["name"] == "Pat" and result["duration_ms"] == 600000
+    assert not client.get(reader, headers=auth()).json()["results"]
+    assert (
+        client.post("/api/conversations/summary", json={"id": ident}, headers=headers).status_code
+        == 404
+    )
+    review = "/api/feedback/" + ident + "?source=fireflies"
+    assert (
+        client.put(review, headers=headers, json={"labels": {"project_risk": True}}).status_code
+        == 200
+    )
+    assert client.get(base + "review", headers=headers).json()["rows"][0]["answers"]["project_risk"]
+    actions = client.get("/api/activity?provider=fireflies&person=" + oid, headers=auth()).json()
+    assert {"shared_actionable", "read_meeting", "shared_review"} <= {
+        x["action"] for x in actions["events"]
+    }
+    assert (
+        client.post(
+            "/api/reader-policies", json=dict(policy, revision=1, grants=[]), headers=auth()
+        ).status_code
+        == 200
+    )
+    assert not client.get(reader, headers=headers).json()["results"]
+    assert (
+        client.put(review, headers=headers, json={"labels": {"project_risk": False}}).status_code
+        == 404
+    )

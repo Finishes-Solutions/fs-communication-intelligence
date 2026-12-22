@@ -168,3 +168,15 @@ def test_the_chosen_model_is_validated_and_applied(db: str) -> None:
     settings = Settings(deployment_environment="local", azure_openai_chat_deployment="gpt-4.1-mini")
     assert with_model(settings, chosen).azure_openai_chat_deployment == "gpt-5-mini"
     assert with_model(settings, cleared) is settings
+
+
+def test_conversation_usage_does_not_raise_email_unit_cost(db: str) -> None:
+    with connect(dbname=db) as conn:
+        before = costs.metered(conn, TZ)
+        record_usage(conn, [UsageRow(OPENAI_EMBEDDING, "meeting", 2, 1000000)], source="fireflies")
+        after = costs.metered(conn, TZ)
+        (entry,) = [r for r in after["by_source"] if r["source"] == "fireflies"]
+        assert entry["chat"] == 0 and entry["embedded"] == 1000000 and entry["usd"] > 0
+        assert after["month_usd"] > before["month_usd"]
+        assert after["per_1000_messages_usd"] == before["per_1000_messages_usd"]
+        conn.rollback()

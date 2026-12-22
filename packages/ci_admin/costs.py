@@ -35,11 +35,21 @@ def metered(conn: Connection, time_zone: str) -> dict[str, Any]:
     totals = conn.execute(
         "SELECT coalesce(sum(estimated_usd) FILTER (WHERE recorded_at >="
         "  date_trunc('month', now() AT TIME ZONE %(tz)s) AT TIME ZONE %(tz)s), 0) AS month,"
+        " coalesce(sum(estimated_usd) FILTER (WHERE source='processing' AND recorded_at >="
+        "  date_trunc('month', now() AT TIME ZONE %(tz)s) AT TIME ZONE %(tz)s), 0) AS email,"
         " coalesce(sum(estimated_usd) FILTER (WHERE recorded_at >="
         "  date_trunc('day', now() AT TIME ZONE %(tz)s) AT TIME ZONE %(tz)s), 0) AS today"
         " FROM ops_usage_cost",
         tz,
     ).fetchone()
+    by_source = conn.execute(
+        """SELECT source, coalesce(sum(calls) FILTER (WHERE meter='openai_chat'),0) AS chat,
+             coalesce(sum(input_tokens) FILTER (WHERE meter='openai_embedding'),0) AS embedded,
+             sum(records) AS records, sum(estimated_usd) AS usd FROM ops_usage_cost
+           WHERE recorded_at >= date_trunc('month', now() AT TIME ZONE %(tz)s) AT TIME ZONE %(tz)s
+           GROUP BY source ORDER BY usd DESC, source""",
+        tz,
+    ).fetchall()
     runs = conn.execute(
         "SELECT r.id, r.trigger, r.started_at, r.finished_at, r.status, r.counts,"
         " coalesce(sum(c.estimated_usd), 0) AS usd,"
@@ -62,7 +72,19 @@ def metered(conn: Connection, time_zone: str) -> dict[str, Any]:
         "month_usd": month,
         "today_usd": _usd(totals["today"] if totals else 0),
         "month_messages": messages,
-        "per_1000_messages_usd": round(month / messages * 1000, 2) if messages else None,
+        "per_1000_messages_usd": round(float(totals["email"]) / messages * 1000, 2)
+        if messages and totals
+        else None,
+        "by_source": [
+            {
+                "source": r["source"],
+                "chat": int(r["chat"]),
+                "embedded": int(r["embedded"]),
+                "records": int(r["records"]),
+                "usd": _usd(r["usd"]),
+            }
+            for r in by_source
+        ],
         "by_day": [
             {
                 "date": r["day"].isoformat(),

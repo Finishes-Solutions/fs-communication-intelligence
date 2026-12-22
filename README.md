@@ -2,6 +2,9 @@
 
 Internal Finishes Solutions project. Status: early development.
 
+[Company conversations](docs/CONVERSATIONS.md) covers reader grants, Teams, Dialpad,
+Fireflies, the 30-day search backfill and the Relay risk pilot.
+
 ## Development
 
 Requires [uv](https://docs.astral.sh/uv/) and Docker. `make dev` starts a local stack with synthetic data only; see [`local/README.md`](local/README.md).
