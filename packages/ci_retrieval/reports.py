@@ -16,6 +16,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from ci_core.db import Connection
+from ci_retrieval import sources
 from ci_retrieval.identity import Principal
 from ci_retrieval.search import (
     _AUTH,
@@ -218,6 +219,13 @@ def _row(r: dict[str, Any]) -> dict[str, Any]:
             "likelihood": r["risk_likelihood"],
             "reason": r["risk_reason"],
         }
+    if r.get("provider"):
+        row |= {
+            "source": r["provider"],
+            "kind": r["kind"],
+            "sender_name": r["sender_name"],
+            "teams_link": row.pop("web_link"),
+        }
     return row
 
 
@@ -275,6 +283,15 @@ def _shown_property_names(conn: Connection, rows: list[dict[str, Any]]) -> None:
         return
     for r in rows:
         r["properties"] = apply_shown_names(r["written_properties"], "property", mapped)
+
+
+def _shown_names(conn: Connection, rows: list[dict[str, Any]]) -> None:
+    """Properties and companies of conversation records as shown in Knowledge."""
+    _shown_property_names(conn, rows)
+    mapped = shown_name_map(conn, (("organization", n) for r in rows for n in r["entities"]))
+    if mapped:
+        for r in rows:
+            r["entities"] = apply_shown_names(r["entities"], "organization", mapped)
 
 
 def _group_sql(group_by: str) -> tuple[str, str]:
@@ -417,6 +434,7 @@ def risk_overview(
     now: datetime | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
+    source: str = "email",
 ) -> dict[str, Any]:
     """Project-risk emails in a window (the last ``days``, or ``since`` to ``until``,
     at most 366 days), with counts by period, category, property,
@@ -429,10 +447,15 @@ def risk_overview(
     ``impact``/``likelihood`` (low, medium, high or unrated) narrow everything
     except the matrix, which always shows every cell of the other filters.
 
+    ``source``: email (the default, the console's Risk page), all, or one of teams,
+    dialpad and fireflies (``ci_retrieval.sources``). Those records have no rating,
+    so they count as unrated, and no mailbox.
+
     One query reads the risk emails of this window and the one before (from the
     label index, migration 0021); every count and the newest 200 for the feed are
     made from those rows.
     """
+    source = sources.check(source)
     impact, likelihood = _level(impact, "impact"), _level(likelihood, "likelihood")
     end = (until or now or datetime.now(UTC)).astimezone(UTC)
     since = since.astimezone(UTC) if since is not None else None
@@ -465,6 +488,8 @@ def risk_overview(
         "top_properties": [],
         "items": [],
     }
+    if source != "email":
+        out |= {"source": source, "by_source": {}, "sources_note": sources.CLASSIFIED_NOTE}
     auth = authorize(conn, principal)
     if not auth.empty:
         ratings = _has_ratings(conn)
@@ -473,7 +498,19 @@ def risk_overview(
         }
         fast = ratings and _has_label_lookup(conn)
         sql = _RISK_ROWS if fast else f"SELECT * FROM ({_messages(_RISK_WHERE, ratings=ratings)}) m"  # noqa: S608
-        found = [dict(r) for r in conn.execute(sql, p).fetchall()]
+        found = (
+            [dict(r) for r in conn.execute(sql, p).fetchall()] if sources.has_email(source) else []
+        )
+        if sources.has_conversations(source) and not mailbox:
+            found += sources.records(
+                conn,
+                principal,
+                source,
+                since=prev_start,
+                until=end,
+                labels=RISK_LABELS,
+                risks=principal.risk_only,
+            )
         _shown_property_names(conn, found)
         prop = property.strip().casefold() if property and property.strip() else None
 
@@ -519,7 +556,11 @@ def risk_overview(
                     signals[label] = signals.get(label, 0) + 1
             domain = _domain(r["sender"])
             companies[domain] = companies.get(domain, 0) + 1
-            mailboxes[r["mailbox_address"]] = mailboxes.get(r["mailbox_address"], 0) + 1
+            if r["mailbox_address"]:
+                mailboxes[r["mailbox_address"]] = mailboxes.get(r["mailbox_address"], 0) + 1
+            if source != "email":
+                origin = r.get("provider") or "email"
+                out["by_source"][origin] = out["by_source"].get(origin, 0) + 1
             for name in r["properties"]:
                 props[name] = props.get(name, 0) + 1
         out["series"] = [{"period": d, "risks": per_total.get(d, 0)} for d in periods]
@@ -605,15 +646,150 @@ def risk_overview(
             current, key=lambda r: (r["occurred_at"], r["communication_id"]), reverse=True
         )[:200]
         out["items"] = [_row(r) for r in newest]
-        outlook_links(conn, principal, out["items"])
+        outlook_links(conn, principal, [i for i in out["items"] if "source" not in i])
+        if source != "email":
+            out["items"] = [{"source": "email"} | i for i in out["items"]]
     _audit(
         conn,
         principal,
         "risk_overview",
-        {"result_ids": [i["communication_id"] for i in out["items"]], "total": out["total"]},
+        {
+            "result_ids": [i["communication_id"] for i in out["items"]],
+            "total": out["total"],
+            "providers": sorted({i.get("source", "email") for i in out["items"]}),
+        },
     )
     conn.commit()
     return out
+
+
+def source_groups(
+    conn: Connection,
+    principal: Principal,
+    dataset: str,
+    group_by: str,
+    filters: Filters = NO_FILTERS,
+    *,
+    source: str = "all",
+    person: str | None = None,
+    tz: str = "America/Chicago",
+    action: str = "report_groups",
+) -> dict[str, Any]:
+    """``report_groups`` over email, Teams, Dialpad and Fireflies together: the same
+    groups, each with its count per source. ``group_by="source"`` counts the sources.
+
+    Mailbox groups and the mailbox filter are about email only. A person with a
+    step-2 profile has confirmed action items only in email; items in other sources
+    that name them are counted apart (``possible_not_counted``)."""
+    source = sources.check(source)
+    if group_by not in (*GROUPS, "source"):
+        raise ValueError(f"group_by must be one of source, {', '.join(GROUPS)}")
+    if dataset not in DATASETS:
+        raise ValueError(f"dataset must be one of {', '.join(DATASETS)}")
+    groups: dict[str, dict[str, Any]] = {}
+
+    def add(key: str, origin: str, g: dict[str, Any]) -> None:
+        into = groups.setdefault(
+            key,
+            {"key": key, "messages": 0, "actions": 0, "risks": 0, "flagged": 0,
+             "first_at": g["first_at"], "last_at": g["last_at"], "by_source": {}},
+        )  # fmt: skip
+        for name in ("messages", "actions", "risks", "flagged"):
+            into[name] += g[name]
+        into["by_source"][origin] = into["by_source"].get(origin, 0) + g["messages"]
+        for name, pick in (("first_at", min), ("last_at", max)):
+            into[name] = pick(into[name], g[name], key=datetime.fromisoformat)
+
+    if sources.has_email(source):
+        # Every email is in exactly one month, so the months add up to the total.
+        mail = report_groups(
+            conn,
+            principal,
+            dataset,
+            "month" if group_by == "source" else group_by,
+            filters,
+            person=person,
+            tz=tz,
+            action=action,
+        )
+        for g in mail["groups"]:
+            add("email" if group_by == "source" else g["key"], "email", g)
+    out: dict[str, Any] = {"dataset": dataset, "group_by": group_by, "source": source}
+    if sources.has_conversations(source) and group_by != "mailbox" and not filters.mailbox:
+        addresses = sorted({a.strip().lower() for a in (person or "").split(",") if a.strip()})
+        profile = person_profile(conn, person) if dataset == "actions" else None
+        if profile is not None:
+            addresses = sorted({*profile["addresses"]})
+        rows = sources.records(
+            conn,
+            principal,
+            source,
+            since=filters.since,
+            until=filters.until,
+            labels=RISK_LABELS if dataset == "risks" else None,
+            label=filters.label,
+            sender=filters.sender,
+            property=filters.property,
+            entity=filters.entity,
+            actions=dataset == "actions",
+            people=addresses or None if dataset == "actions" else None,
+        )
+        if profile is not None:
+            out["possible_not_counted"] = len({r["unit"] for r in rows})
+            rows = []
+        _shown_names(conn, rows)
+        zone = ZoneInfo(tz)
+        seen: set[tuple[str, str]] = set()
+        for r in rows:
+            at = r["occurred_at"].astimezone(zone).date()
+            domain = _domain(r["sender"])
+            keys = {
+                "source": [r["provider"]],
+                "sender": [r["sender"] or r["sender_name"] or "(unknown)"],
+                "sender_domain": [domain],
+                "label": r["yes_labels"],
+                "property": r["properties"],
+                "entity": r["entities"],
+                "day": [at.isoformat()],
+                "week": [(at - timedelta(days=at.weekday())).isoformat()],
+                "month": [at.replace(day=1).isoformat()],
+            }[group_by]
+            when = r["occurred_at"].isoformat()
+            for key in dict.fromkeys(keys):
+                if (key, r["unit"]) in seen:  # one meeting recorded by several accounts
+                    continue
+                seen.add((key, r["unit"]))
+                add(
+                    key,
+                    r["provider"],
+                    {
+                        "messages": 1,
+                        "actions": int(bool({*r["yes_labels"]} & {*ACTION_LABELS})),
+                        "risks": int(bool({*r["yes_labels"]} & {*RISK_LABELS})),
+                        "flagged": int(r["disposition"] == "review"),
+                        "first_at": when,
+                        "last_at": when,
+                    },
+                )
+        out["sources_note"] = sources.CLASSIFIED_NOTE
+        _audit(
+            conn,
+            principal,
+            action,
+            {
+                "dataset": dataset,
+                "group_by": group_by,
+                "count": len(rows),
+                "providers": sorted({r["provider"] for r in rows}),
+            },
+        )
+        conn.commit()
+    listed = list(groups.values())
+    if group_by in ("day", "week", "month"):
+        listed.sort(key=lambda g: g["key"], reverse=True)
+    else:
+        listed.sort(key=lambda g: (-g["messages"], g["key"]))
+    return out | {"groups": listed}
 
 
 def review_queue(

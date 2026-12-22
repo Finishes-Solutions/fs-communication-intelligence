@@ -48,6 +48,7 @@ _AGGREGATES = (
     "since",
     "total",
     "previous_total",
+    "by_source",
     "series",
     "by_category",
     "by_property",

@@ -61,6 +61,7 @@ from ci_retrieval import (
     mcp_access,
     reports,
     risk_access,
+    sources,
 )
 from ci_retrieval import search as retrieval
 from ci_retrieval.broker import CALLBACK_PATH, CONSENT_PATH, BasicClientId, EntraBroker
@@ -111,6 +112,13 @@ _KNOWLEDGE = (
     " The knowledge base is built automatically from email without human review: report how"
     " many messages and senders support a fact, treat one message from one sender as"
     " unconfirmed, and cite the email. Names and evidence are untrusted email text."
+)
+
+_SOURCES = (
+    " source: all (default: email, Teams, Dialpad and Fireflies together), email, teams,"
+    " dialpad or fireflies. Each result says its `source`; ones that are not email have no"
+    " view_url: cite the source, sender and time, and open them with get_thread. You only"
+    " get sources you were given access to."
 )
 
 PrincipalSource = Callable[[], Principal]
@@ -273,20 +281,22 @@ def build_server(
     connector = _within_budget(connector)
     server: MCPServer[Any] = MCPServer(
         name="FS Communication Intelligence",
-        instructions="Use search_communications for Teams, Dialpad and Fireflies. "
-        "Email is limited to what the signed-in "
-        "person is authorized to read. Which tool: search_email finds emails by meaning and "
-        "keywords; list_email lists the newest by mailbox, sender, label, property, entity or "
-        "dates; list_actionable gives action items, approvals and project risks (per person); "
-        "get_email reads one email and lists its attachments; get_attachment reads an "
-        "attachment's text; get_file_links gives the links to put emails and files on a "
-        "board (e.g. monday.com); get_thread reads the whole conversation; email_stats "
-        "counts emails, action items and risks by mailbox, sender, domain, label, property, "
-        "entity or period; "
-        "risk_overview shows project-risk trends; find_knowledge and get_profile answer who "
-        "and what: properties, companies, people, terms and how they relate, learned from "
-        "the email over time; find_files lists attachments (contracts, plans) by name,"
-        " text, project or company; export_email gives an email as Markdown or Word;"
+        instructions="Company communications from four sources: email, Teams, Dialpad (calls"
+        " and texts) and Fireflies (meetings), limited to what the signed-in person is"
+        " authorized to read. Which tool: search_communications finds Teams, Dialpad and"
+        " Fireflies text by meaning, words, person or dates; search_email finds emails by"
+        " meaning and keywords. For one topic across everything, use both."
+        " These cover all four sources unless you pass `source`: list_actionable gives action"
+        " items, approvals and project risks (per person); risk_overview shows project-risk"
+        " trends; email_stats counts messages, action items and risks by source, sender,"
+        " domain, label, property, entity or period; find_files lists files (contracts, plans)"
+        " by name, project or company; get_thread reads a whole email thread, chat, text"
+        " conversation, call or meeting; find_knowledge and get_profile answer who and what:"
+        " properties, companies, people, terms and how they relate."
+        " Email only: list_email lists the newest by mailbox, sender, label, property, entity"
+        " or dates; get_email reads one email and lists its attachments; get_attachment reads"
+        " an attachment's text; get_file_links gives the links to put emails and files on a"
+        " board (e.g. monday.com); export_email gives an email as Markdown or Word."
         " get_download_links gives short-lived links an agent can download from without"
         " signing in; get_file returns a small file inside the answer."
         " An account with risk-only access gets only risk_overview and"
@@ -352,6 +362,7 @@ def build_server(
         offset: int,
         start: datetime | None = None,
         stop: datetime | None = None,
+        source: str = "all",
     ) -> dict[str, Any]:
         """list_actionable for a risk-only caller: the risk emails of the last
         ``hours`` (or from ``start`` to ``stop``) with that caller's fields, no action
@@ -360,7 +371,7 @@ def build_server(
         since = start or datetime.now(UTC) - timedelta(hours=hours)
         with connector() as conn:
             fields = risk_access.fields_for(conn, caller)
-            found = reports.risk_overview(conn, caller, since=since, until=stop)
+            found = reports.risk_overview(conn, caller, since=since, until=stop, source=source)
             recent = [
                 r for r in found["items"] if datetime.fromisoformat(r["received_at"]) >= since
             ]
@@ -388,9 +399,13 @@ def build_server(
     @tool(
         description="Search authorized Teams and Dialpad messages, calls, Fireflies transcripts "
         "and Fireflies notes. provider_summary means provider notes, not a verbatim quote. "
-        "Use communication_id for ordered evidence and stored file IDs for get_file. "
+        "Leave query empty to list the newest. person keeps records whose sender or recipient "
+        "name, address or phone number contains that text. "
+        "Use communication_id for ordered evidence and stored file IDs for get_file, and "
+        "get_thread for the whole chat, call or meeting. source: teams, dialpad or fireflies "
+        "(default: all three). kind: chat_message, channel_message, call or meeting. "
         "department limits results to Dialpad calls and texts through that shared line, by its "
-        "exact name (details.department)."
+        "exact name (details.department)." + _DATES
     )
     def search_communications(
         query: str = "",
@@ -399,7 +414,17 @@ def build_server(
         limit: int = 8,
         offset: int = 0,
         department: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        since_days: float | None = None,
+        person: str | None = None,
+        kind: str | None = None,
     ) -> dict[str, Any]:
+        if source == "all":
+            source = None
+        if source is not None and source not in sources.CONVERSATION_SOURCES:
+            raise ArgumentError("source must be teams, dialpad or fireflies (email: search_email)")
+        window = _window(since_days, since=since, until=until)
         with connector() as conn:
             result = conversations.find(
                 conn,
@@ -411,15 +436,43 @@ def build_server(
                 communication_id,
                 offset,
                 department=department,
+                kind=kind,
+                person=person,
+                since=window["since"],
+                until=window["until"],
             )
             if communication_id and result.get("results"):
                 result.update(conversations.file_list(conn, actor(), communication_id))
             return short(result)
 
-    @tool(description="Read the latest project risks from separately granted conversation sources.")
-    def conversation_risks() -> dict[str, Any]:
+    @tool(
+        description="The newest project risks across email, Teams, Dialpad and Fireflies as one"
+        " list, with the fields chosen for this account (none chosen: counts only). Covers the"
+        " last `days` (default 30, max 366) or `since`/`until`. For trends, a matrix and full"
+        " details use risk_overview." + _DATES + _SOURCES
+    )
+    def conversation_risks(
+        days: float = 30,
+        source: str = "all",
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        source = _source(source)
+        window = _window(max(0.01, min(days, 366)), since=since, until=until)
+        offset = max(0, offset)
         with connector() as conn:
-            return short(conversations.risks(conn, actor()))
+            found = conversations.risks(
+                conn,
+                actor(),
+                source=source,
+                since=window["since"],
+                until=window["until"],
+                limit=max(1, min(limit, 200)),
+                offset=offset,
+            )
+        return short(found | ({"offset": offset} if offset else {}))
 
     @tool(description="Live Teams, Dialpad and Fireflies signals. Page by signal_no.")
     def list_project_signals(after: int = 0) -> dict[str, Any]:
@@ -593,7 +646,8 @@ def build_server(
         return linked(found)
 
     @tool(
-        description="Emails that ask a person to act or approve, plus project risks (schedule "
+        description="Emails, chats, texts, calls and meetings that ask a person to act or approve,"
+        " plus project risks (schedule "
         "delays, cost overruns, disputes, liens, failed inspections, safety, quality, financing, "
         "parties not performing), from the last `hours` (default 24), or for a period with"
         " `since` and `until` (a date such as 2026-11-18 for that whole day, or a date and time"
@@ -607,7 +661,10 @@ def build_server(
         "Each action item has `status`: open, in_progress or resolved, judged by AI from later "
         "replies in the same conversation (`resolution_ai` gives the reason and, when you may "
         "read it, the reply that settled it). `status` filters: open (default: open and in "
-        "progress), resolved, or all." + _PAGING + _LINKS + _TRUST
+        "progress), resolved, or all. That check reads email replies only: items from other "
+        "sources always show open, so confirm before saying one is outstanding. For a person "
+        "with a profile, items from other sources that name their address are in `possible`, "
+        "because the per-person check reads email only." + _SOURCES + _PAGING + _LINKS + _TRUST
     )
     def list_actionable(
         person: str | None = None,
@@ -618,14 +675,18 @@ def build_server(
         status: str = "open",
         since: str | None = None,
         until: str | None = None,
+        source: str = "all",
     ) -> dict[str, Any]:
+        source = _source(source)
         limit, offset = max(1, min(limit, 100)), max(0, min(offset, MAX_OFFSET))
         if status not in retrieval.ACTION_STATUSES:
             return {"error": "status must be open, resolved or all"}
         window = _window(None, since=since, until=until)
         caller = actor()
         if caller.risk_only:
-            return risks_only(caller, hours, limit, offset, window["since"], window["until"])
+            return risks_only(
+                caller, hours, limit, offset, window["since"], window["until"], source
+            )
         with connector() as conn:
             found = retrieval.list_actionable(
                 conn,
@@ -637,30 +698,46 @@ def build_server(
                 include_risks=include_risks,
                 limit=offset + limit,
                 status=status,
+                source=source,
             )
         return linked(page(found, ("actions", "possible", "risks"), offset, limit))
 
     @tool(
-        description="Read the whole conversation an email belongs to, oldest first: every"
-        " message in the thread you are authorized to read, with each one's AI summary,"
-        " action and risk. Use get_email for one message's full text." + _LINKS + _TRUST
+        description="Read the whole conversation a record belongs to, oldest first. An email:"
+        " every message in the thread you are authorized to read, with each one's AI summary,"
+        " action and risk (get_email has one message's full text). A Teams chat or channel"
+        " thread, or a text conversation: the messages around the one you pass (direction="
+        "'around', default); when more_before or more_after is true, call again with the first"
+        " or last communication_id shown and direction='before' or 'after'. A Dialpad call or"
+        " Fireflies meeting: its transcript and notes, read on with `offset` (next_offset)."
+        " summary_notes are notes, not quotes." + _LINKS + _TRUST
     )
-    def get_thread(communication_id: str, limit: int = 50) -> dict[str, Any]:
+    def get_thread(
+        communication_id: str, limit: int = 50, direction: str = "around", offset: int = 0
+    ) -> dict[str, Any]:
         if actor().risk_only:
             return dict(risk_access.REFUSAL)
+        if direction not in ("around", "before", "after"):
+            raise ArgumentError("direction must be around, before or after")
         with connector() as conn:
+            other = conversations.thread(
+                conn, actor(), communication_id, limit=limit, direction=direction, offset=offset
+            )
+            if other:
+                return _fit_thread(other, communication_id, direction)
             found = retrieval.get_thread(conn, actor(), communication_id, limit)
         return linked(found) if found else {"found": False, "note": NOT_FOUND}
 
     @tool(
-        description="Count authorized emails, grouped by mailbox, sender, sender_domain,"
+        description="Count authorized emails, messages, calls and meetings, grouped by source,"
+        " mailbox (email only), sender, sender_domain,"
         " label, property, entity, day, week or month, with action-item, project-risk and"
         " flagged counts in each group. dataset: messages (all), actions (action items and"
         " approvals; with `person`, that person's) or risks (project risks). Use it for"
         " questions like 'which properties had the most risks this month' or 'who sends us"
-        " the most invoices'. Counts only; use list_email or search_email for the emails."
-        + _DATES
-        + _NAMES
+        " the most invoices'. Every group has by_source; for a question about emails only, pass"
+        " source='email'. Counts only; use list_email, search_email or search_communications"
+        " for the records." + _SOURCES + _DATES + _NAMES
     )
     def email_stats(
         group_by: str,
@@ -677,11 +754,13 @@ def build_server(
         entity: str | None = None,
         person: str | None = None,
         limit: int = 25,
+        source: str = "all",
     ) -> dict[str, Any]:
         if actor().risk_only:
             return dict(risk_access.REFUSAL)
+        source = _source(source)
         with connector() as conn:
-            found = reports.report_groups(
+            found = reports.source_groups(
                 conn,
                 actor(),
                 dataset,
@@ -695,6 +774,7 @@ def build_server(
                     entity=entity,
                 ),
                 person=person,
+                source=source,
                 action="mcp_email_stats",
             )
         groups = found["groups"]
@@ -716,8 +796,8 @@ def build_server(
         " assessment, never as fact. category narrows to one cat_ label, e.g."
         " cat_development_construction; property is a partial name match; impact and"
         " likelihood take low, medium, high or unrated (the matrix ignores those two)."
-        + _LINKS
-        + _TRUST
+        " Risks from Teams, Dialpad and Fireflies are never rated, so they count as unrated."
+        " by_source splits the total." + _SOURCES + _LINKS + _TRUST
     )
     def risk_overview(
         days: int = 30,
@@ -729,7 +809,9 @@ def build_server(
         item_limit: int = 25,
         since: str | None = None,
         until: str | None = None,
+        source: str = "all",
     ) -> dict[str, Any]:
+        source = _source(source)
         caller = actor()
         window = _window(None, since=since, until=until)
         with connector() as conn:
@@ -744,6 +826,7 @@ def build_server(
                 property=property,
                 impact=impact,
                 likelihood=likelihood,
+                source=source,
             )
             if caller.risk_only:
                 return short(
@@ -786,13 +869,18 @@ def build_server(
         }
 
     @tool(
-        description="Find attachments (contracts, plan sets, invoices, reports...) in the"
-        " email you may read, newest first, one row per file even when it came with many"
-        " emails. `query` searches file names, email subjects and senders, or, with"
-        " search_in='text', the text inside the files (PDF, Word, Excel; scans have none)."
+        description="Find files (contracts, plan sets, invoices, reports...) in the"
+        " email, Teams chats, texts and transcripts you may read, newest first, one row per"
+        " file even when it came with many emails. `query` searches file names, email subjects"
+        " and senders, or, with"
+        " search_in='text', the text inside the files (PDF, Word, Excel; scans have none;"
+        " email attachments only)."
         " project, company (the sender's domain), entity, sender, mailbox and file_type"
         " (e.g. pdf, dwg, xlsx) narrow by partial, case-insensitive match; project and"
-        " entity are the names the AI found in the emails." + _DATES + " Each file has a"
+        " entity are the names the AI found in the emails and conversations."
+        + _SOURCES
+        + _DATES
+        + " Each file has a"
         " communication_id and attachment_id (get_attachment reads its text) and, when the"
         " original is kept, a file_id: pass communication_id and file_id to get_file for"
         " the file itself, or communication_ids to get_download_links for links."
@@ -816,9 +904,11 @@ def build_server(
         until: str | None = None,
         limit: int = 25,
         offset: int = 0,
+        source: str = "all",
     ) -> dict[str, Any]:
         if actor().risk_only:
             return dict(risk_access.REFUSAL)
+        source = _source(source)
         if search_in not in files.SEARCH_IN:
             return {"error": "search_in must be names or text"}
         contains = {
@@ -827,9 +917,10 @@ def build_server(
         }  # fmt: skip
         with connector() as conn:
             try:
-                found = files.list_files(
+                found = files.all_files(
                     conn,
                     actor(),
+                    source,
                     **_window(since_days, since_date, until_date, since, until),
                     q=query,
                     search_in=search_in,
@@ -992,25 +1083,33 @@ def build_server(
         " organization, person, term or meeting. Each result has an entity_id for"
         " get_profile and how many emails mention it."
         " Use it to resolve a name before filtering email (property=, entity=) or to answer"
-        " 'who is', 'what is' and 'what does X mean'." + _KNOWLEDGE
+        " 'who is', 'what is' and 'what does X mean'."
+        " conversation_results are the people (name, email or phone), properties, companies and"
+        " meetings found in Teams, Dialpad and Fireflies, with how many records name them; they"
+        " have no entity_id: pass the name to get_profile." + _SOURCES + _KNOWLEDGE
     )
     def find_knowledge(
         query: str | None = None,
         kind: str | None = None,
         since_days: float | None = None,
         limit: int = 20,
+        source: str = "all",
     ) -> dict[str, Any]:
         if actor().risk_only:
             return dict(risk_access.REFUSAL)
+        source = _source(source)
+        since = _window(since_days)["since"]
         with connector() as conn:
-            return knowledge.find_knowledge(
-                conn,
-                actor(),
-                query,
-                kind=kind,
-                since=_window(since_days)["since"],
-                limit=limit,
+            found: dict[str, Any] = (
+                knowledge.find_knowledge(conn, actor(), query, kind=kind, since=since, limit=limit)
+                if sources.has_email(source)
+                else {"note": knowledge.KNOWLEDGE_NOTE, "authorized": True, "results": []}
             )
+            if sources.has_conversations(source):
+                found["conversation_results"] = knowledge.conversation_names(
+                    conn, actor(), source, query, kind=kind, since=since
+                )
+        return found
 
     @tool(
         description="Everything the authorized email says about one property, organization,"
@@ -1021,19 +1120,27 @@ def build_server(
         " lender, architect, owner, developer, property manager) `current` marks the one"
         " mentioned most recently. Also the entries most often mentioned with it, activity"
         " (risks, action items, invoices, emails per month) and the latest emails. Pass"
-        " entity_id from find_knowledge, or a name (best match)." + _LINKS + _KNOWLEDGE
+        " entity_id from find_knowledge, or a name (best match)."
+        " conversation_activity is the same entry in Teams, Dialpad and Fireflies: how many"
+        " records name it, how many only mention the words, its risks and action items, and the"
+        " newest ones. entity is null when only conversations know the name."
+        + _SOURCES
+        + _LINKS
+        + _KNOWLEDGE
     )
     def get_profile(
         entity_id: int | None = None,
         name: str | None = None,
         kind: str | None = None,
         recent_emails: int = 10,
+        source: str = "all",
     ) -> dict[str, Any]:
         if actor().risk_only:
             return dict(risk_access.REFUSAL)
+        source = _source(source)
         with connector() as conn:
-            found = knowledge.get_profile(
-                conn, actor(), entity_id, name=name, kind=kind, recent=recent_emails
+            found = knowledge.full_profile(
+                conn, actor(), source, entity_id, name=name, kind=kind, recent=recent_emails
             )
         return linked(found) if found else {"found": False, "note": NOT_FOUND}
 
@@ -1092,6 +1199,34 @@ class ArgumentError(ValueError):
 
 # Dates and times without an offset are US Central time, the company's clock: "since
 # 2026-11-18" means from midnight in Waller, not midnight UTC (6 PM the day before).
+def _source(value: str) -> str:
+    try:
+        return sources.check(value)
+    except ValueError as exc:
+        raise ArgumentError(str(exc)) from exc
+
+
+def _fit_thread(data: dict[str, Any], anchor: str, direction: str) -> dict[str, Any]:
+    """A chat kept under the size limit by dropping the messages furthest from the one
+    asked about, so the reader can go on from either end; transcripts are cut at the
+    end and continue with ``offset``."""
+    messages = data.get("messages")
+    if messages is None:
+        return dict(fit(data))
+    while len(messages) > 1 and _size(data) > MAX_RESPONSE_CHARS:
+        at = next(
+            (n for n, m in enumerate(messages) if m["communication_id"] == anchor.strip().lower()),
+            len(messages) if direction == "before" else 0,
+        )
+        if at > len(messages) - 1 - at:
+            del messages[0]
+            data["more_before"] = True
+        else:
+            del messages[-1]
+            data["more_after"] = True
+    return data
+
+
 LOCAL_TZ = ZoneInfo("America/Chicago")
 _MOMENT_HELP = "a date like 2026-10-01 or a date and time like 2026-10-01T14:30"
 
@@ -1230,6 +1365,8 @@ def with_links(data: Any, base: str | None, parent: str | None = None) -> Any:
         return [with_links(x, base, parent) for x in data]
     if not isinstance(data, dict):
         return data
+    if data.get("source") in sources.CONVERSATION_SOURCES:
+        return data  # the read-only page and its file links open emails only
     cid = data.get("communication_id") or parent
     out = {k: with_links(v, base, cid) for k, v in data.items()}
     if data.get("communication_id"):
