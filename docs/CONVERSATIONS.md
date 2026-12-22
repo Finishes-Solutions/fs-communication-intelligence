@@ -127,6 +127,10 @@ A call or text through a department, office or call center line keeps that line'
 
 At 900 pixels or narrower the console uses a bottom tab bar, and tables become cards at 700 pixels. An opened message fills the screen, and the device's Back returns to the same place in the list. Fireflies notes and AI recaps are Markdown. The console builds headings, lists, bold text and web links from them and never inserts them as HTML.
 
+### Profile photos
+
+Staff show with their Microsoft 365 profile photo beside email, Teams messages and Dialpad calls and texts. People without one, and everyone outside the company, keep their initials. The ingestion app's `profile_photos` timer checks hourly and reads Graph once a day with the `User.Read.All` permission it already holds, keeping one small image per account (`profile_photos`, at most 100 KB). A match needs the exact email address or alias, or a Dialpad number that belongs to one person only; a name never matches. `POST /api/photos` returns photos only for the addresses asked, to people who can open the console or the read-only page. A photo is display only and grants nothing.
+
 ### Relay handoff
 
 **Use the built-in worker for project risk decisions.** The separate Communication Intelligence connection under Connections supports local rules and searches. The built-in listener reuses the email worker's signed-in MCP connection. Do not paste a provider key or the MCP URL into that form.

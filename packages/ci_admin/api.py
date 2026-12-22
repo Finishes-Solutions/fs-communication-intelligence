@@ -679,6 +679,16 @@ def build_admin_app(
             source=source,
         )
 
+    def photos(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        """Staff faces for the addresses already on the caller's page."""
+        from ci_conversations.photos import lookup
+
+        asked = body.get("addresses")
+        if not isinstance(asked, list):
+            asked = []
+        with connector("ci_search") as conn:
+            return {"photos": lookup(conn, [a for a in asked if isinstance(a, str)])}
+
     def conversation_search(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
         from ci_retrieval import conversations
 
@@ -1772,6 +1782,7 @@ def build_admin_app(
             endpoint(summarize_call, (*CONSOLE, "Communications.Reader.Scoped")),
             methods=["POST"],
         ),
+        Route("/api/photos", endpoint(photos, READER_PAGE), methods=["POST"]),
         Route("/api/messages", endpoint(messages, CONSOLE)),
         Route("/api/messages/{id}", endpoint(message, READER_PAGE)),
         Route("/api/messages/{id}/files/{file_id}", endpoint(attachment, READER_PAGE)),

@@ -99,7 +99,7 @@ jobs:
           done
           (cd check/ingestion && env -i PATH=/usr/bin:/bin PYTHONPATH=.python_packages/lib/site-packages \
             DEPLOYMENT_ENVIRONMENT=development "$py" -c \
-            "import function_app as f; assert {x.get_function_name() for x in f.app.get_functions()} == set('capture process teams_backfill dialpad_backfill fireflies_backfill conversations conversation_files teams_history dialpad_calls dialpad_history dialpad_mms_history dialpad_names dialpad_recap dialpad_sms dialpad_sms_history dialpad_sms_reconcile fireflies_history fireflies_meetings fireflies_poll'.split())")
+            "import function_app as f; assert {x.get_function_name() for x in f.app.get_functions()} == set('capture process profile_photos teams_backfill dialpad_backfill fireflies_backfill conversations conversation_files teams_history dialpad_calls dialpad_history dialpad_mms_history dialpad_names dialpad_recap dialpad_sms dialpad_sms_history dialpad_sms_reconcile fireflies_history fireflies_meetings fireflies_poll'.split())")
           (cd check/search && env -i PATH=/usr/bin:/bin PYTHONPATH=.python_packages/lib/site-packages \
             DEPLOYMENT_ENVIRONMENT=development ENTRA_TENANT_ID=00000000-0000-0000-0000-000000000001 \
             SEARCH_PUBLIC_URL=https://example.azurewebsites.net SEARCH_API_CLIENT_ID=x \

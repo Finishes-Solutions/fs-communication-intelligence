@@ -113,6 +113,30 @@ def dialpad_names(timer: func.TimerRequest) -> None:
     _sync_provider("dialpad", stream="names")
 
 
+# Checks hourly, reads Microsoft 365 once a day.
+@app.timer_trigger(schedule="30 25 * * * *", arg_name="timer", use_monitor=True)
+def profile_photos(timer: func.TimerRequest) -> None:
+    import httpx
+
+    from ci_conversations import photos
+    from ci_core.azure_auth import default_credential
+    from ci_core.db import connect
+
+    settings = load_settings()
+    if not settings.capture_enabled:
+        return
+    scope = "https://graph.microsoft.com/.default"
+    with connect(role="ci_ingest") as conn, httpx.Client(timeout=30) as http:
+        if not photos.due(conn):
+            return
+        conn.commit()
+        key = settings.dialpad_api_key.get_secret_value() if settings.dialpad_api_key else None
+        counts = photos.refresh(
+            conn, http, lambda: default_credential().get_token(scope).token, key
+        )
+    logging.info("profile photos: %s", counts)
+
+
 # Independent triggers keep slow company exports out of the live path.
 @app.timer_trigger(schedule="30 * * * * *", arg_name="timer", use_monitor=True)
 def conversations(timer: func.TimerRequest) -> None:
