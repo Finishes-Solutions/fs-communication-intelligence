@@ -247,7 +247,9 @@ def test_risk_reports(p: dict[str, Any]) -> None:
 
     listed = tool(p, EVERYTHING, "conversation_risks", SINCE)
     assert listed["by_source"] == every["by_source"]
-    assert listed["items"] == []  # no fields were chosen for this reader
+    # This reader may open every one of them, so no chosen fields are needed.
+    assert len(listed["items"]) == every["total"] and "fields_shown" not in listed
+    assert all(i["communication_id"] and i["risk_ai"] for i in listed["items"])
     one = tool(p, EVERYTHING, "conversation_risks", SINCE | {"source": "dialpad"})
     assert one["by_source"] == {"dialpad": 1}
     assert tool(p, EVERYTHING, "conversation_risks", {"until": "2026-01-02", "days": 1})

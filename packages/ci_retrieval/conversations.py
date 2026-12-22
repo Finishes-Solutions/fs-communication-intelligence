@@ -200,7 +200,8 @@ def risks(
     limit: int = 200,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Project risks of the last 30 days (or the period) with this reader's fields."""
+    """Project risks of the last 30 days (or the period). A risk the reader may open is
+    shown in full; one seen only through a Risks grant has the fields chosen for them."""
     from ci_retrieval import sources
 
     source = sources.check(source)
@@ -256,20 +257,59 @@ def risks(
         counts[row["source"]] = counts.get(row["source"], 0) + 1
     page = rows[max(0, offset) : max(0, offset) + max(1, min(limit, 200))]
     fields = risk_access.fields_for(conn, caller)
+    readable = _readable(conn, caller, auth, page)
     finish(
         conn,
         caller,
         "conversation_risks",
         [{"communication_id": r["communication_id"], "provider": r["source"]} for r in page],
     )
-    return {
+    items = []
+    for r in page:
+        if r["communication_id"] in readable:
+            items.append(
+                {"source": r["source"], "communication_id": r["communication_id"]}
+                | risk_access.item(r, _FULL_RISK, [])
+            )
+        elif fields:
+            items.append({"source": r["source"]} | risk_access.item(r, fields, []))
+    out: dict[str, Any] = {
         "since": since.isoformat(),
         "recent_count": len(rows),
         "by_source": counts,
-        "fields_shown": sorted(fields),
-        "items": [{"source": r["source"]} | risk_access.item(r, fields, []) for r in page]
-        if fields
-        else [],
+        "items": items,
+    }
+    if len(readable) < len(page) or caller.risk_only:
+        out["fields_shown"] = sorted(fields)  # for the risks this reader may not open
+    return out
+
+
+_FULL_RISK = frozenset({"date", "subject", "sender", "property", "category", "summary"})
+
+
+def _readable(
+    conn: Connection, caller: Principal, auth: search.Authorization, page: list[dict[str, Any]]
+) -> set[str]:
+    """Which of these already authorized risks the reader may also open: allowed by a
+    rule (and tool limit) other than a Risks grant, which never opens the record."""
+    if caller.risk_only or not auth.policy or not page:
+        return set()
+    return {
+        r["id"]
+        for r in conn.execute(
+            """SELECT c.id::text AS id
+               FROM unnest(%(ids)s::uuid[],%(sources)s::text[]) AS c(id,provider)
+               WHERE ci.reads_item(c.id,%(rules)s::jsonb,%(me)s,c.provider,false)
+               AND (%(mcp)s::jsonb IS NULL
+                    OR ci.mcp_reads_item(c.id,%(mcp)s::jsonb,%(me)s,c.provider,false))""",
+            {
+                "ids": [r["communication_id"] for r in page],
+                "sources": [r["source"] for r in page],
+                "rules": auth.policy,
+                "me": auth.reader,
+                "mcp": auth.mcp_rules,
+            },
+        )
     }
 
 
