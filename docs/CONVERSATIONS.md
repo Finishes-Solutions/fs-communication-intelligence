@@ -70,9 +70,31 @@ Under **MCP limits** choose a reader or group, add data rules and check the allo
 
 Under **Activity** filter by person, source, access method or action. Open an event to see which records you can still view. Older events may lack provider information.
 
+## Agent tools across sources
+
+AI agents (Claude, ChatGPT, Copilot, AMP) reach the four sources through the same MCP server. `source` is `all` (default), `email`, `teams`, `dialpad` or `fireflies`; every result names its `source`.
+
+| Tool | Teams, Dialpad and Fireflies |
+| --- | --- |
+| `search_communications` | Search by meaning and words, with `source`, `kind`, `person` (name, address or phone number of a sender or recipient), `department` and `since`/`until`. An empty query lists the newest. |
+| `get_thread` | A chat or text conversation around a message (`direction` `before`/`after` pages on), or a whole call or meeting with its notes (`offset` reads on). |
+| `list_actionable` | Action items and risks. Always `open`: the resolution check reads email replies only. For a person with a profile, items naming their address are in `possible`, because the per-person check reads email only. |
+| `risk_overview`, `conversation_risks` | Counted by source. Never rated, so they are `unrated` in the matrix. `conversation_risks` covers 30 days unless told otherwise. |
+| `email_stats` | Counts with `by_source` in every group, and `group_by=source`. Mailbox groups are email only. |
+| `find_files` | Files sent in chats and texts, and stored transcripts, by name, sender, project or company. The text inside these files is not indexed. |
+| `find_knowledge`, `get_profile` | `conversation_results` and `conversation_activity`: people, properties, companies and meetings, counted at the time of the call. The knowledge base itself still learns from email only. |
+
+Access is the same as everywhere else: the reader's source rules, then the MCP limits of the tool asked, applied before anything is listed or counted (`ci_retrieval.sources`). **A reader with email access only gets nothing from the other sources, and is not told they exist.** To open them, save source rules for the person or a group. An MCP limit that already allows one of these tools for a source now applies to that source too.
+
+Records from before a source was switched on are searchable and count in totals, but were never checked for action items, risks, properties or companies. Each answer says so (`sources_note`).
+
+Long periods in `find_files` are read newest part first. If the time runs out, `email_searched_since` says how far back the email files were read.
+
+**Speed (2026-12-22, dev server, measured from a Mac).** `conversation_risks` timed out because PostgreSQL read the classification of every email to find a few conversations; it now takes about 3 seconds. Migration 0058 looks up call summaries and conversation files by key: one call's transcript took 28 seconds (also in the console), its summaries now 0.1 second. A year of files without search words took 45 seconds and now about 13. Tested on synthetic records; how well agents use the combined answers is unmeasured.
+
 ## Provisioning
 
-Use the existing database migration runner before updating the app packages. Migration 0041 preserves the earlier Fireflies ledger entry. Migration 0045 adds the company enrollment, publication checkpoint, partition status and reader rules. Migration 0046 adds Fireflies grouping and excludes even older meetings from the live feed. Migrations 0047 through 0049 add keyed retrieval, aggregate import progress and per-version details. Migrations 0050–0053 add source usage, independent polling, indexed recaps, private files and MCP policies. Existing Teams partitions refresh the display metadata on the next import. An unchanged message keeps its version, signal and vectors. Migration 0054 allows live Fireflies evidence from the new signal format. Apply the additive ConversationDecision migration and regenerate the Prisma client in Relay. Keep the existing email roles, credentials and deployment switches intact.
+Use the existing database migration runner before updating the app packages. Migration 0041 preserves the earlier Fireflies ledger entry. Migration 0045 adds the company enrollment, publication checkpoint, partition status and reader rules. Migration 0046 adds Fireflies grouping and excludes even older meetings from the live feed. Migrations 0047 through 0049 add keyed retrieval, aggregate import progress and per-version details. Migrations 0050–0053 add source usage, independent polling, indexed recaps, private files and MCP policies. Existing Teams partitions refresh the display metadata on the next import. An unchanged message keeps its version, signal and vectors. Migration 0054 allows live Fireflies evidence from the new signal format. Migration 0058 rewrites the call summary and conversation file views for speed, with the same rows. Apply the additive ConversationDecision migration and regenerate the Prisma client in Relay. Keep the existing email roles, credentials and deployment switches intact.
 
 Configure the ingestion identity and secret references using the names in [the example environment](../config/runtime.example.env). Use distinct account references per dataset. Enable capture and processing only on a prepared installation. The timer and signed push routes also require `CONVERSATION_SYNC=true`. The CLI uses the capture and processing switches directly.
 
@@ -141,7 +163,7 @@ Staff show with their Microsoft 365 profile photo beside email, Teams messages a
 4. In the **hosted worker's app settings**, set `RELAY_CONVERSATIONS=shadow` and restart the worker. Local development uses the same variable in Relay's .env file. Keep the risk listener active and confirm the global pause is off. Shadow applies to this listener only. It leaves existing email modes in place.
 5. Check **Relay → Triage → Conversation reviews** after a qualifying new Teams post, Dialpad message or call, or Fireflies meeting. Check the source coverage panel and worker log if none arrive. Verify that the pilot produced no AMP write. An old meeting or a duplicate owner copy should produce no new decision.
 
-The MCP tools are `search_communications` (including evidence by ID and offset), `conversation_risks` and `list_project_signals`. The ordered feed contains a version ID, original time, activation time, project hints, topic tags, risk or change-order numbers and a direction, update, resolution or review signal. The transcript, amounts, contact details and file links stay out of AMP.
+Relay reads `list_project_signals`; the tools agents use are under **Agent tools across sources**. The ordered feed contains a version ID, original time, activation time, project hints, topic tags, risk or change-order numbers and a direction, update, resolution or review signal. The transcript, amounts, contact details and file links stay out of AMP.
 
 The default is off. Shadow advances its own ledger so pilot events are not replayed when writing starts. After the pilot, writing requires RELAY_CONVERSATIONS=writing, the existing risk listener in writing mode, integration authentication, unpaused writes and an active AMP integration. AMP's review setting controls whether confirmation lands on the register or in proposals.
 

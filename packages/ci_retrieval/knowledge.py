@@ -20,6 +20,7 @@ from typing import Any
 
 from ci_core.db import Connection, required
 from ci_processing.knowledge import ENTITY_KINDS, SINGLE_ROLES, fold
+from ci_retrieval import sources
 from ci_retrieval.identity import Principal
 from ci_retrieval.search import (
     _AUTH,
@@ -535,6 +536,87 @@ def get_profile(
         "activity": {"labels": activity_labels, "by_month": months},
         "recent_emails": emails,
     }
+
+
+def conversation_names(
+    conn: Connection,
+    principal: Principal,
+    source: str,
+    query: str | None,
+    *,
+    kind: str | None = None,
+    since: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """At most 10 people, properties, companies and meetings from Teams, Dialpad and
+    Fireflies. Counted per call from what the reader may open; nothing is stored."""
+    found = sources.names(conn, principal, source, query=query, kind=kind, since=since)
+    _audit(
+        conn,
+        principal,
+        "knowledge_find",
+        {
+            "count": len(found),
+            "result_ids": [f["communication_id"] for f in found],
+            "providers": sorted({s for f in found for s in f["sources"]}),
+            "kind": kind,
+            "query": bool(query),
+        },
+    )
+    conn.commit()
+    return found
+
+
+def full_profile(
+    conn: Connection,
+    principal: Principal,
+    source: str,
+    entity_id: int | None = None,
+    *,
+    name: str | None = None,
+    kind: str | None = None,
+    recent: int = 10,
+) -> dict[str, Any] | None:
+    """``get_profile`` plus the same entry in the conversations (matched by any of its
+    names or addresses the reader may see). With only conversations knowing the
+    name, ``entity`` is None. ``source`` other than all or email keeps the
+    conversation part; an entity_id still needs the email entry for its names."""
+    mail = None
+    if sources.has_email(source) or entity_id is not None:
+        mail = get_profile(conn, principal, entity_id, name=name, kind=kind, recent=recent)
+    if source == "email" or (entity_id is not None and mail is None):
+        return mail
+    entity = (mail or {}).get("entity") or {}
+    # The best match for a name may be a different entry; follow it only when the
+    # name asked for is one of its own.
+    known = [entity.get("name"), entity.get("email"), *entity.get("also_written", [])]
+    if entity_id is None and name:
+        same = fold(name) in {fold(k) for k in known if k}
+        known = [name, *(known if same else [])]
+    found = sources.activity(
+        conn,
+        principal,
+        [k for k in known if k],
+        source,
+        kind=kind or (entity.get("kind") if len(known) > 1 else None),
+        recent=recent,
+    )
+    if found is not None:
+        _audit(
+            conn,
+            principal,
+            "knowledge_profile",
+            {
+                "found": True,
+                "result_ids": [r["communication_id"] for r in found["recent"]],
+                "providers": sorted(found["by_source"]),
+            },
+        )
+        conn.commit()
+    if not sources.has_email(source):
+        mail = None
+    if mail is None and found is None:
+        return None
+    return (mail or {"note": KNOWLEDGE_NOTE, "entity": None}) | {"conversation_activity": found}
 
 
 def _facts(

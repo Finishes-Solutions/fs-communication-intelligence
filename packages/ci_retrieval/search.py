@@ -1837,6 +1837,7 @@ def list_actionable(
     status: str = "open",
     since: datetime | None = None,
     until: datetime | None = None,
+    source: str = "email",
 ) -> dict[str, Any]:
     """Messages asking ``person`` to act, plus risk items, from the last ``hours``, or
     from ``since`` (to ``until``, exclusive, when given).
@@ -1863,7 +1864,15 @@ def list_actionable(
     Risks are emails labelled ``project_risk`` (schedule, cost, dispute, lien,
     inspection, safety, quality, financing, non-performance), company-wide
     within the caller's grants.
+
+    ``source``: email (the default), all, or one of teams, dialpad and fireflies
+    (``ci_retrieval.sources``). Those items are checked neither for a person nor
+    for a resolution: they are always ``open``, and for a person with a profile
+    the ones naming their address are ``possible``.
     """
+    from ci_retrieval import sources
+
+    source = sources.check(source)
     if status not in ACTION_STATUSES:
         raise ValueError("status must be open, resolved or all")
     addresses = sorted({a.strip().lower() for a in (person or "").split(",") if a.strip()})
@@ -1874,7 +1883,9 @@ def list_actionable(
     # Resolved items are filtered after the query, so read more than a page when
     # only some statuses are wanted.
     fetch = limit if status == "all" else min(limit * 3, 300)
-    if profile is not None:
+    if not sources.has_email(source):
+        actions = []
+    elif profile is not None:
         actions = _routed(conn, principal, since, profile["key"], "yes", fetch, until)
         possible = _routed(conn, principal, since, profile["key"], "review", fetch, until)
     else:
@@ -1900,9 +1911,27 @@ def list_actionable(
             limit,
             labels=RISK_LABELS,
         )
-        if include_risks
+        if include_risks and sources.has_email(source)
         else []
     )
+    if sources.has_conversations(source):
+        named = sorted({*profile["addresses"]}) if profile else people
+        asked: list[dict[str, Any]] = []
+        if status != "resolved":
+            asked = [
+                sources.item(r) | {"status": "open", "resolution_ai": None}
+                for r in sources.records(
+                    conn, principal, source, since=since, until=until, actions=True, people=named
+                )
+            ]
+        if profile is not None:
+            possible, asked = sources.merge(possible, asked, limit), []
+        actions = sources.merge(actions, asked, limit)
+        if include_risks:
+            other = sources.records(
+                conn, principal, source, since=since, until=until, labels=RISK_LABELS
+            )
+            risks = sources.merge(risks, [sources.item(r) for r in other], limit)
     _audit(
         conn,
         principal,
@@ -1917,6 +1946,7 @@ def list_actionable(
             "person_filter": len(addresses),
             "person_check": profile["key"] if profile else None,
             "status": status,
+            "providers": sorted({i.get("source", "email") for i in actions + possible + risks}),
         },
     )
     conn.commit()
@@ -1931,6 +1961,7 @@ def list_actionable(
         "actions": actions,
         "possible": possible,
         "risks": risks,
+        **({"sources_note": sources.CLASSIFIED_NOTE} if source != "email" else {}),
         "coverage": {} if principal.mcp_rules else coverage(conn),
     }
 

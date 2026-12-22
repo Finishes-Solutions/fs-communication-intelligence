@@ -235,7 +235,7 @@ def test_risk_only_grant_never_returns_excerpts(company: Any) -> None:
         assert not search.list_email(c, who)["results"]
         assert not conversations.find(c, who, EMBEDDER)["results"]
         assert not conversations.signals(c, who)["results"]
-        summary = conversations.risks(c, who)
+        summary = conversations.risks(c, who, since=NOW - timedelta(days=60))
         assert summary["recent_count"] > 0 and not summary["items"]
 
 
@@ -333,7 +333,7 @@ def test_fireflies_search_only_replay_notes_and_edited_meeting(company: Any) -> 
         assert len(full) == 3 and full[0]["chunk_kind"] == "transcript_window"
         assert "supplier" not in str(full) and "ExampleSecret" not in str(full)
         assert not conversations.signals(c, reader)["results"]
-        assert not conversations.risks(c, reader)["recent_count"]
+        assert not conversations.risks(c, reader, since=NOW)["recent_count"]
 
 
 def test_fireflies_copies_collapse_only_after_permissions(company: Any) -> None:
@@ -451,7 +451,7 @@ def test_relay_signals_grant_does_not_open_source_text(company: Any) -> None:
         assert not conversations.find(
             c, relay, EMBEDDER, communication_id=rows[0]["communication_id"]
         )["results"]
-        assert not conversations.risks(c, relay)["recent_count"]
+        assert not conversations.risks(c, relay, since=NOW)["recent_count"]
         assert not search.list_email(c, relay)["results"]
     with company("ci_operator") as c:
         save(c, ADMIN, policy(relay, revision=1))
@@ -1108,7 +1108,7 @@ def test_live_meeting_classification_and_speaker_access(company: Any) -> None:
             assert not collection(c, denied, section, "fireflies", 3650, "", 0, 25)["rows"]
         ident = next(r["communication_id"] for r in found if r["title"] == "Courtyard")
         assert reviewable(c, viewer, ident) and not reviewable(c, denied, ident)
-        assert conversations.risks(c, viewer)["recent_count"] == 2
+        assert conversations.risks(c, viewer, since=NOW)["recent_count"] == 2
         signals = conversations.signals(c, viewer)["results"]
         assert len(signals) == 2 and all(r["provider"] == "fireflies" for r in signals)
         assert len(conversations.signals(c, viewer, signals[0]["signal_no"])["results"]) == 1
@@ -1119,7 +1119,7 @@ def test_live_meeting_classification_and_speaker_access(company: Any) -> None:
         assert conversations.signals(c, relay)["results"] == signals
         assert not conversations.meeting(c, relay, ident)["results"]
         assert not conversations.find(c, relay, EMBEDDER, communication_id=ident)["results"]
-        assert not conversations.risks(c, relay)["recent_count"]
+        assert not conversations.risks(c, relay, since=NOW)["recent_count"]
         assert not conversations.meeting(c, denied, ident)["results"]
         card = conversations.find(c, viewer, EMBEDDER, communication_id=ident)["results"][0]
         assert "meeting_timing" not in card["details"]

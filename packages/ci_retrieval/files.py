@@ -16,10 +16,12 @@ a file sent about two projects is in both project folders.
 
 from __future__ import annotations
 
-from datetime import datetime
+import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ci_core.db import Connection
+from ci_retrieval import sources
 from ci_retrieval.identity import Principal
 from ci_retrieval.search import (
     _AUTH,
@@ -97,6 +99,8 @@ def _contains(group_by: str) -> str:
 SEARCH_IN = ("names", "text")
 MAX_FOLDERS = 500
 MAX_OFFSET = 5000
+READ_SECONDS = 20.0  # start no further part of a long period after this
+LONGEST_DAYS = 3 * 366  # then everything older at once
 
 
 class FilesUnavailable(RuntimeError):
@@ -179,6 +183,7 @@ def list_files(
     limit: int = 50,
     offset: int = 0,
     contains: dict[str, str] | None = None,
+    most: int = 100,
 ) -> dict[str, Any]:
     """Files, newest first, one row per file; ``group_by``/``group`` keeps the files
     of one folder, ``contains`` (grouping -> text) the files whose project, company,
@@ -191,7 +196,7 @@ def list_files(
     for name in wanted:
         if name not in GROUPS:
             raise ValueError(f"contains takes {', '.join(GROUPS)}")
-    limit, offset = max(1, min(limit, 100)), max(0, min(offset, MAX_OFFSET))
+    limit, offset = max(1, min(limit, most)), max(0, min(offset, MAX_OFFSET))
     auth = authorize(conn, principal)
     rows: list[dict[str, Any]] = []
     more = False
@@ -233,6 +238,111 @@ def list_files(
     )
     conn.commit()
     return {"files": rows, "offset": offset, "has_more": more}
+
+
+def all_files(
+    conn: Connection,
+    principal: Principal,
+    source: str = "all",
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    q: str | None = None,
+    search_in: str = "names",
+    limit: int = 50,
+    offset: int = 0,
+    contains: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Files from email and from Teams, Dialpad and Fireflies, newest first. The text
+    inside conversation files is not indexed, so a text search reads email only."""
+    source = sources.check(source)
+    limit, offset = max(1, min(limit, 100)), max(0, min(offset, MAX_OFFSET))
+    end = offset + limit
+    mail: dict[str, Any] = {"files": [], "has_more": False}
+    if sources.has_email(source):
+        # Both lists are read up to the end of the page, then merged by date.
+        mail = _mail_files(
+            conn, principal, since, until, end, q=q, search_in=search_in, contains=contains
+        )
+    other: list[dict[str, Any]] = []
+    if sources.has_conversations(source) and not (search_in == "text" and (q or "").strip()):
+        other = sources.files(
+            conn, principal, source, since=since, until=until, query=q, contains=contains
+        )
+    both = sources.merge(mail["files"], other, end)
+    page = both[offset:]
+    shown = [f for f in page if f["source"] != "email"]
+    if sources.has_conversations(source):
+        _audit(
+            conn,
+            principal,
+            "list_files",
+            {
+                "result_ids": sorted({f["communication_id"] for f in shown}),
+                "files": len(shown),
+                "providers": sorted({f["source"] for f in shown}),
+            },
+        )
+        conn.commit()
+    return {
+        "files": page,
+        "offset": offset,
+        "has_more": mail["has_more"] or len(mail["files"]) + len(other) > end,
+        **{k: mail[k] for k in ("email_searched_since", "email_note") if k in mail},
+    }
+
+
+def _mail_files(
+    conn: Connection,
+    principal: Principal,
+    since: datetime | None,
+    until: datetime | None,
+    end: int,
+    *,
+    q: str | None,
+    search_in: str,
+    contains: dict[str, str] | None,
+) -> dict[str, Any]:
+    """The newest ``end`` email files. Without words to search, a long period is read
+    newest part first and only as far back as needed: a year at once took 45 s or more
+    (2026-12-22). When the time is used up first, the answer says how far it read."""
+    if (q or "").strip():
+        return list_files(
+            conn, principal, since=since, until=until, q=q, search_in=search_in,
+            limit=end, contains=contains, most=MAX_OFFSET + 100,
+        )  # fmt: skip
+    began = time.monotonic()
+    found: dict[str, dict[str, Any]] = {}
+    stop, days, more = until, 30, False
+    top = until or datetime.now(UTC)
+    while True:
+        start: datetime | None = top - timedelta(days=days)
+        if since is not None and start is not None and start <= since:
+            start = since
+        elif days > LONGEST_DAYS:
+            start = None
+        part = list_files(
+            conn, principal, since=start, until=stop, limit=end, contains=contains,
+            most=MAX_OFFSET + 100,
+        )  # fmt: skip
+        for f in part["files"]:
+            if f["file_key"] in found:
+                found[f["file_key"]]["emails"] += f["emails"]
+            else:
+                found[f["file_key"]] = f
+        more = part["has_more"]
+        out: dict[str, Any] = {"files": list(found.values())[:end], "has_more": True}
+        if len(found) >= end:
+            return out | {"has_more": more or len(found) > end or start != since}
+        if start is None or start == since:
+            return out | {"has_more": more}
+        if time.monotonic() - began > READ_SECONDS:
+            return out | {
+                "email_searched_since": start.isoformat(),
+                "email_note": "Email files were read back to email_searched_since only. For older"
+                " ones call again with until set to that time, or add words to query.",
+            }
+        stop, days = start, days + 60
 
 
 def file_folders(

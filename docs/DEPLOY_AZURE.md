@@ -539,15 +539,17 @@ The hosted endpoint is written to the MCP standard (Streamable HTTP; OAuth prote
 |---|---|
 | `search_email` | Finding emails by meaning and keywords, with filters for mailbox, sender, label, property, entity and dates |
 | `list_email` | The newest emails matching filters, e.g. a mailbox's mail since a date |
-| `list_actionable` | Action items, approvals and project risks; with `person`, that person's (the per-person check tells Chuck Sr. from Chuck Jr.) |
+| `list_actionable` | Action items, approvals and project risks from email, Teams, Dialpad and Fireflies; with `person`, that person's (the per-person check tells Chuck Sr. from Chuck Jr.) |
 | `get_email` | One email in full, with its people, labels and attachments |
 | `get_attachment` | An attachment's extracted text, a page at a time |
 | `get_file_links` | Links for up to 25 emails and their stored files (`view_url`, `download_url`), for putting them on a monday.com item's Files column or anywhere else as links; no email text |
-| `get_thread` | The whole conversation an email belongs to, oldest first |
-| `email_stats` | Counts of emails, action items and risks by mailbox, sender, domain, label, property, entity, day, week or month |
+| `get_thread` | The whole email thread, chat, text conversation, call or meeting a record belongs to, oldest first |
+| `email_stats` | Counts of emails, messages, calls and meetings, action items and risks by source, mailbox, sender, domain, label, property, entity, day, week or month |
 | `risk_overview` | Project-risk trends: change from the previous period, top categories, properties, companies and mailboxes, newest risks |
 | `find_knowledge` | Look up a property, organization, person (name or address) or term the email has taught the knowledge base (`docs/KNOWLEDGE.md`) |
 | `get_profile` | Everything the mail says about one entry: who works where, who has which role on a property, what it owns, related entries, activity and latest emails, each fact with its message and sender support |
+
+The other sources in these tools (2026-12-22): `docs/CONVERSATIONS.md` "Agent tools across sources".
 
 Dates and times (2026-11-18): `search_email`, `list_email`, `email_stats`, `find_files`, `list_actionable` and `risk_overview` take `since` and `until`: a date (`2026-11-18`, that whole day) or a date and time (`2026-11-18T14:30`), in US Central time unless the value ends in `Z` or an offset. `until` is the end: a date includes that whole day, a time stops just before it. So "today since 2 PM" is `since=2026-11-18T14:00`, one day is `since=2026-11-18, until=2026-11-18`, and "everything since Monday" is `since=2026-11-16`. The older `since_date`/`until_date` (date only) still work and now also count days in Central time (before, they counted UTC days, so an evening email fell on the next day). `list_email` reads a long period a page at a time: while `has_more` is true, call again with `until` = the `next_until` it returns (the `offset` paging stops after about 275 emails). A malformed date comes back as `{"error": ...}` the agent can correct.
 
