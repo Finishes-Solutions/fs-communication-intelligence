@@ -30,7 +30,7 @@ def process(timer: func.TimerRequest) -> None:
 
 
 def _sync_provider(name: str, *, stream: str = "live") -> None:
-    from ci_conversations.sync import account_for, history_pending, sync
+    from ci_conversations.sync import account_for, backfill_pending, history_pending, sync
     from ci_core.db import connect
 
     settings = load_settings()
@@ -72,6 +72,8 @@ def _sync_provider(name: str, *, stream: str = "live") -> None:
         if not lock or not lock["ok"]:
             return
         if stream in {"history", "sms", "mms"} and not history_pending(conn, name, account, stream):
+            return
+        if stream == "backfill" and not backfill_pending(conn, name, account):
             return
         stamp = schedule.claim(conn, cid) if stream == "live" else None
         if stream == "live" and not stamp:
@@ -150,6 +152,22 @@ def fireflies_poll(timer: func.TimerRequest) -> None:
 @app.timer_trigger(schedule="20 */3 * * * *", arg_name="timer", use_monitor=True)
 def fireflies_history(timer: func.TimerRequest) -> None:
     _sync_provider("fireflies", stream="history")
+
+
+# A longer, one-time import requested with `ci conversations all backfill --days N`.
+@app.timer_trigger(schedule="35 */3 * * * *", arg_name="timer", use_monitor=True)
+def teams_backfill(timer: func.TimerRequest) -> None:
+    _sync_provider("teams", stream="backfill")
+
+
+@app.timer_trigger(schedule="55 */3 * * * *", arg_name="timer", use_monitor=True)
+def dialpad_backfill(timer: func.TimerRequest) -> None:
+    _sync_provider("dialpad", stream="backfill")
+
+
+@app.timer_trigger(schedule="0 */3 * * * *", arg_name="timer", use_monitor=True)
+def fireflies_backfill(timer: func.TimerRequest) -> None:
+    _sync_provider("fireflies", stream="backfill")
 
 
 @app.route(route="dialpad/sms", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)

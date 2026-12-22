@@ -1162,3 +1162,154 @@ def test_overview_counts_recent_records_once_by_event_time(company: Any) -> None
         ]
         assert set(rows[0]) == {"provider", "kind", "hours_ago", "records", "published"}
         c.rollback()
+
+
+def test_backfill_extends_history_once_for_search_only(company: Any, monkeypatch: Any) -> None:
+    from types import SimpleNamespace
+
+    from ci_conversations import sync as module
+    from ci_conversations.pipeline import source
+
+    account = "backfill-company"
+    edge = NOW - timedelta(days=30)
+    early = replace(SAMPLE, native_id="early", occurred=NOW - timedelta(days=45), modified=NOW)
+    ancient = replace(early, native_id="ancient", occurred=NOW - timedelta(days=61))
+    covered = replace(early, native_id="covered", occurred=NOW - timedelta(days=3))
+    with company("ci_operator") as c:
+        activate(c, "teams", account, "operator", NOW)
+    with company("ci_ingest") as c:
+        assert ingest(c, BACK, "teams", account, early) == "outside_window"
+        assert not module.backfill_pending(c, "teams", account)
+        assert not module.backfill_pending(c, "teams", "unknown-company")
+    with company("ci_operator") as c:
+        for days in (30, 366):
+            with pytest.raises(ValueError):
+                module.request_backfill(c, "teams", account, "operator", days, NOW)
+        since = module.request_backfill(c, "teams", account, "operator", 60, NOW)
+        assert since == NOW - timedelta(days=60)
+        with pytest.raises(ValueError):
+            module.request_backfill(c, "teams", account, "operator", 90, NOW)
+        assert c.execute("SELECT 1 FROM audit_events WHERE action='company_backfill'").fetchone()
+
+    seen = []
+
+    def pages(s: Any, provider: str, start: Any, until: Any, conn: Any, stream: str) -> Any:
+        seen.append((start, until, stream))
+        cid = source(conn, provider, account)["connection_id"]
+        yield from (early, ancient, covered)
+        conn.execute(
+            """INSERT INTO conversation_partitions
+            (connection_id,stream,partition_key,failure_code,details_ready)
+            VALUES(%s,'backfill','users/a/chats',%s,false) ON CONFLICT
+            (connection_id,stream,partition_key)
+            DO UPDATE SET failure_code=excluded.failure_code""",
+            (cid, code),
+        )
+        conn.commit()
+        raise RuntimeError("1 Teams partitions incomplete")
+
+    monkeypatch.setattr(module, "read", pages)
+    monkeypatch.setattr("ci_conversations.sync.backends.processing_backends", lambda s: BACK)
+    settings: Any = SimpleNamespace()
+    with company("ci_ingest") as c:
+        code = "503"  # a temporary failure is retried
+        with pytest.raises(RuntimeError):
+            module._backfill(c, settings, "teams", account)
+        assert module.backfill_pending(c, "teams", account)
+        code = "roster_403"  # a refused member list never clears: finish and keep the gap
+        assert module._backfill(c, settings, "teams", account) == {"roster_gaps": 1}
+        assert not module.backfill_pending(c, "teams", account)
+        assert module._backfill(c, settings, "teams", account) == {}
+        assert seen == [(since, NOW, "backfill")] * 2
+        rows = c.execute(
+            """SELECT m.native_id,v.actionable FROM communications m
+            JOIN conversation_versions v ON v.version_id=m.active_version_id
+            WHERE m.connection_id=%s""",
+            (source(c, "teams", account)["connection_id"],),
+        ).fetchall()
+        assert [(r["native_id"], r["actionable"]) for r in rows] == [("early", False)]
+    assert edge > since
+
+
+def test_dialpad_backfill_reads_texts_once_and_calls_to_the_old_boundary(
+    company: Any, monkeypatch: Any
+) -> None:
+    from types import SimpleNamespace
+
+    from ci_conversations import sms
+    from ci_conversations import sync as module
+
+    account = "backfill-lines"
+    edge = NOW - timedelta(days=30)
+    with company("ci_operator") as c:
+        activate(c, "dialpad", account, "operator", NOW)
+        module.request_backfill(c, "dialpad", account, "operator", 31, NOW)
+    text = replace(
+        SAMPLE, native_id="sms:old", scope_kind="dialpad_user", occurred=edge - timedelta(hours=5)
+    )
+    exports, windows = [], []
+
+    def recent(http: Any, key: str, start: Any, until: Any, *, days: int) -> list[Item]:
+        exports.append((start, until))
+        return [text]
+
+    def calls(s: Any, provider: str, start: Any, until: Any, conn: Any, stream: str) -> Any:
+        windows.append((start, until))
+        return iter(())
+
+    monkeypatch.setattr(sms, "recent", recent)
+    monkeypatch.setattr(module, "read", calls)
+    monkeypatch.setattr("ci_conversations.sync.backends.processing_backends", lambda s: BACK)
+    settings: Any = SimpleNamespace(
+        dialpad_api_key=SimpleNamespace(get_secret_value=lambda: "fixture")
+    )
+    with company("ci_ingest") as c:
+        assert module._backfill(c, settings, "dialpad", account) == {"search_only": 1}
+        assert not module.backfill_pending(c, "dialpad", account)
+        assert module._backfill(c, settings, "dialpad", account) == {}
+    assert exports == [(NOW - timedelta(days=31), edge)]
+    assert (windows[0][0], windows[-1][1]) == (NOW - timedelta(days=31), edge)
+    assert len(windows) == 4
+
+
+def test_departments_label_stored_records_and_filter_by_access(
+    company: Any, monkeypatch: Any
+) -> None:
+    from ci_conversations import names, sms
+    from ci_conversations.pipeline import source
+
+    base = replace(
+        SAMPLE, scope_kind="dialpad_user", scope="line", kind="call", people=(PAT, MORGAN)
+    )
+    with company("ci_ingest") as c:
+        for ident in ("call:901", "call:902"):
+            ingest(c, BACK, "dialpad", "company", replace(base, native_id=ident))
+        text = replace(base, native_id="sms:903", kind="chat_message")
+        ingest(c, BACK, "dialpad", "company", text)
+        c.commit()
+        cid = source(c, "dialpad", "company")["connection_id"]
+        line = {"type": "department", "name": "Marketing"}
+        monkeypatch.setattr(
+            names,
+            "pages",
+            lambda *a, **k: [{"call_id": 901, "entry_point_target": line}, {"call_id": 902}],
+        )
+        found = [replace(text, details={"department": "Marketing"})]
+        monkeypatch.setattr(sms, "recent", lambda *a, **k: found)
+        window = (NOW - timedelta(days=1), NOW + timedelta(days=1))
+        http: Any = None
+        assert names.label_departments(c, http, "k", cid, *window) == {"found": 2, "updated": 2}
+        assert names.label_departments(c, http, "k", cid, *window)["updated"] == 0
+    who = Principal(str(uuid4()), MORGAN, (READER_SCOPED,))
+    stranger = Principal(str(uuid4()), "stranger@example.org", (READER_SCOPED,))
+    with company("ci_operator") as c:
+        save(c, ADMIN, policy(who, {"source": "dialpad", "mode": "all"}))
+        c.commit()
+    with company("ci_search") as c:
+        assert conversations.departments(c, who)["departments"] == [
+            {"name": "Marketing", "records": 2}
+        ]
+        assert conversations.departments(c, stranger)["departments"] == []
+        rows = conversations.find(c, who, EMBEDDER, department="marketing")["results"]
+        assert len(rows) == 2 and all(r["details"]["department"] == "Marketing" for r in rows)
+        assert not conversations.find(c, stranger, EMBEDDER, department="Marketing")["results"]

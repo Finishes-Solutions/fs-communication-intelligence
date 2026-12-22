@@ -113,6 +113,20 @@ In **Schedule & runs**, set the live interval, local time zone, active hours and
 
 Use `ci conversations PROVIDER live` for a manual poll or `ci conversations PROVIDER reconcile` to re-read the latest 30 days, including late transcripts and edits. Reconciliation preserves original time eligibility. An explicit Teams deletion withdraws the record. A provider's omission from a page does not imply deletion. Use exclusions for other withdrawals. Set `CONVERSATION_SYNC=false` to stop timer and webhook processing. Use `ci conversations all disable --actor OPERATOR` to suspend publication and capture without resetting T.
 
+### Import a longer history once
+
+The first import covers the 30 days before activation. To go further back, run `ci conversations all backfill --days 60 --actor OPERATOR` (31 to 365 days before now, once per source; needs migration 0056). It records the request. The ingestion timers `teams_backfill`, `dialpad_backfill` and `fireflies_backfill` then import the earlier part in resumable steps and stop. These records are screened, masked and embedded for search only: no labels, action items, risks or Relay signals. Dialpad exports texts and calls separately. Teams reads by last change, so an old message edited recently is included. If Microsoft refuses a chat's member list, that chat stays withheld, the import finishes, and the watermark's `roster_gaps` counts the accounts affected.
+
+Matthew requested 60 days on 2026-12-21, back to 2026-10-23 02:12 UTC.
+
+### Dialpad departments
+
+A call or text through a department, office or call center line keeps that line's name in `details.department`, including a call that a person answered after it rang the department. Rows show it as "via" the department, the Dialpad page filters by it (shareable as `department=`), and `search_communications` takes `department` with the exact name. It is a display and search field only: it never grants access. Texts sent from a person's own number have none, even if that person belongs to a department. `ci conversations dialpad departments` fills it in for records stored before 2026-12-21. It reads the call list and text export again but no transcript, and makes no AI call.
+
+### Phones and AI notes
+
+At 900 pixels or narrower the console uses a bottom tab bar, and tables become cards at 700 pixels. An opened message fills the screen, and the device's Back returns to the same place in the list. Fireflies notes and AI recaps are Markdown. The console builds headings, lists, bold text and web links from them and never inserts them as HTML.
+
 ### Relay handoff
 
 **Use the built-in worker for project risk decisions.** The separate Communication Intelligence connection under Connections supports local rules and searches. The built-in listener reuses the email worker's signed-in MCP connection. Do not paste a provider key or the MCP URL into that form.

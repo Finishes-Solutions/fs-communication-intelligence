@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from ci_conversations.providers import Row, _dialpad_get, _label, dialpad_item
+from ci_conversations.providers import Row, _dialpad_get, _label, department, dialpad_item
 from ci_core.db import Connection
 
 
@@ -115,3 +115,40 @@ def refresh(
         )
     conn.commit()
     return {"updated": len(updates)}
+
+
+def label_departments(
+    conn: Connection, http: httpx.Client, key: str, cid: Any, since: datetime, until: datetime
+) -> dict[str, int]:
+    """Add the department to stored calls and texts. No text is read again or re-embedded."""
+    from ci_conversations.sms import recent
+
+    found: dict[str, str] = {}
+    start = since
+    while start < until:
+        end = min(until, start + timedelta(days=14))
+        for call in pages(
+            http,
+            key,
+            "call",
+            started_after=int(start.timestamp() * 1000) - 1,
+            started_before=int(end.timestamp() * 1000),
+        ):
+            if name := department(call):
+                found["call:" + str(call["call_id"])] = name
+        start = end
+    for text in recent(http, key, since, until, days=min(365, (until - since).days + 1)):
+        if text.details.get("department"):
+            found[text.native_id] = str(text.details["department"])
+    updated = conn.execute(
+        """UPDATE conversation_versions v
+        SET details=v.details||jsonb_build_object('department',d.value)
+        FROM jsonb_each_text(%s::jsonb) d
+        JOIN communications c ON c.native_id=d.key AND c.connection_id=%s
+          AND c.dataset_key=ci.active_dataset()
+        JOIN communication_versions cv ON cv.communication_id=c.id
+        WHERE v.version_id=cv.id AND v.details->>'department' IS DISTINCT FROM d.value""",
+        (json.dumps(found), cid),
+    ).rowcount
+    conn.commit()
+    return {"found": len(found), "updated": updated}

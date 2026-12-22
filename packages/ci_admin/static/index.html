@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>FS Communication Intelligence</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
@@ -14,6 +14,7 @@
   <div id="shell" class="shell signed-out">
     <aside class="side">
       <div class="brand">
+        <button id="read-back" type="button" class="btn ghost"></button>
         <div class="brand-mark" id="brand-mark"></div>
         <div class="brand-text">
           <div class="brand-name">FS Communication Intelligence</div>
@@ -31,6 +32,7 @@
       </main>
     </div>
   </div>
+  <nav id="tabbar" class="tabbar" aria-label="Main pages" hidden></nav>
   <div id="toast" role="status" hidden></div>
 </body>
 </html>

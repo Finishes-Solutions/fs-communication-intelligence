@@ -65,6 +65,7 @@ def find(
     room: str | None = None,
     files_only: bool = False,
     kind: str | None = None,
+    department: str | None = None,
 ) -> dict[str, Any]:
     if caller.risk_only:
         return dict(risk_access.REFUSAL)
@@ -76,6 +77,7 @@ def find(
         room=str(UUID(room)) if room else None,
         files_only=files_only,
         kind=kind,
+        department=(department or "").strip() or None,
         id=str(UUID(communication_id)) if communication_id else None,
     )
     if not args["rules"]:
@@ -95,7 +97,7 @@ def find(
           coalesce(1-(k.embedding <=> %(vec)s::vector),0)
           + CASE WHEN %(q)s<>'' AND strpos(lower(concat_ws(' ',c.title,c.details->>'room',
               c.details->>'team',c.details->>'files',c.details->>'sender',
-              c.details->>'recipients')),lower(%(q)s))>0 THEN 2 ELSE 0 END
+              c.details->>'recipients',c.details->>'department')),lower(%(q)s))>0 THEN 2 ELSE 0 END
           + ts_rank_cd(k.tsv,websearch_to_tsquery('english',%(q)s)) AS score
       FROM published_conversations c
       CROSS JOIN LATERAL (
@@ -114,6 +116,8 @@ def find(
         + """ AND (%(id)s::uuid IS NULL OR c.id=%(id)s::uuid)
       AND (%(kind)s::text IS NULL OR c.kind=%(kind)s)
       AND (%(room)s::uuid IS NULL OR c.scope_id=%(room)s::uuid)
+      AND (%(department)s::text IS NULL
+           OR lower(c.details->>'department')=lower(%(department)s))
       AND (NOT %(files_only)s OR jsonb_array_length(c.details->'files')>0)
     ), ranked AS (SELECT *,row_number() OVER (
       PARTITION BY connection_id, coalesce(meeting_key,communication_id)
@@ -489,6 +493,24 @@ def meeting(conn: Connection, caller: Principal, ident: str) -> dict[str, Any]:
     for row in rows:
         _meeting_turns(row)
     return finish(conn, caller, "read_meeting", rows)
+
+
+def departments(conn: Connection, caller: Principal) -> dict[str, Any]:
+    """Shared Dialpad lines with at least one call or text this reader may open."""
+    if caller.risk_only:
+        return {"departments": []}
+    args = params(conn, caller, "dialpad")
+    if not args["rules"]:
+        return {"departments": []}
+    rows = conn.execute(
+        """SELECT c.details->>'department' AS name, count(*) AS records
+        FROM published_conversations c
+        WHERE c.provider='dialpad' AND c.details ? 'department' AND """
+        + _ALLOWED
+        + " GROUP BY 1 ORDER BY 2 DESC,1",
+        args,
+    ).fetchall()
+    return {"departments": rows}
 
 
 def transcript(

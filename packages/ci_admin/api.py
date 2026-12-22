@@ -717,6 +717,8 @@ def build_admin_app(
                             if a["id"] == r["communication_id"]
                         }
                 return result
+            if q.get("view") == "departments":
+                return conversations.departments(conn, principal)
             if q.get("source") == "email":
                 return conversations.email_cards(
                     conn, principal, embedder, q.get("q", ""), limit, offset
@@ -773,6 +775,7 @@ def build_admin_app(
                 room=q.get("room"),
                 files_only=q.get("files") == "1",
                 kind=q.get("kind") or None,
+                department=q.get("department", "")[:255] or None,
             )
 
     def summarize_call(request: Request, principal: Principal, body: dict[str, Any]) -> Any:

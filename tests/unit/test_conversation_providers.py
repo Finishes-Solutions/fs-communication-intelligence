@@ -510,3 +510,30 @@ def test_only_live_source_words_establish_resolution() -> None:
     assert signed and signed["proof"] == "approved" and signed["order"] == "7"
     no_code = facts(["Standup", "R-9 has been resolved."], answer)
     assert no_code and not no_code["proof"]
+
+
+def test_text_export_skips_only_rows_without_a_line() -> None:
+    from ci_conversations.sms import parse_report
+
+    head = "message_id,date,timezone,target_id,target_type,encrypted_aes_text,from_phone,to_phone\n"
+    at = WHEN.replace(tzinfo=None).isoformat(sep=" ")
+    good = f"1,{at},UTC,9,user,Pipe is in,7135550100,7135550101\n"
+    orphan = f"2,{at},UTC,,,Pipe is in,7135550100,7135550101\n"
+    assert [i.native_id for i in parse_report((head + good + orphan).encode(), WHEN, END)] == [
+        "sms:1"
+    ]
+    with pytest.raises(ValueError, match="line identity"):
+        parse_report((head + orphan).encode(), WHEN, END)
+
+
+def test_department_line_is_kept_when_a_person_answers() -> None:
+    marketing = {"id": 9, "type": "department", "name": "Marketing"}
+    person = {"id": 501, "type": "user", "name": "Alex", "email": "alex@a.test"}
+    call = {"date_started": MS, "call_id": 7, "target": person, "direction": "inbound"}
+    routed = p.dialpad_item({**call, "entry_point_target": marketing}, [])
+    assert routed.details["department"] == "Marketing"
+    assert routed.scope == "501" and routed.people == p.dialpad_item(call, []).people
+    assert "department" not in p.dialpad_item(call, []).details
+    assert "department" not in p.dialpad_item({**call, "entry_point_target": person}, []).details
+    text = {"id": 8, "created_date": MS, "target": marketing, "text_content": "Banner is ready"}
+    assert p.dialpad_item(text).details["department"] == "Marketing"

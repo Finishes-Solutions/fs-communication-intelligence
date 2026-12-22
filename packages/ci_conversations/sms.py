@@ -2,6 +2,7 @@
 
 import csv
 import io
+import logging
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -17,6 +18,7 @@ def parse_report(content: bytes, start: datetime, until: datetime) -> list[Item]
     if not fields.issubset(reader.fieldnames or ()):
         raise ValueError("Expected Dialpad text records with message content")
     items: list[Item] = []
+    skipped = 0
     for row in reader:
         dt = datetime.fromisoformat(row["date"])
         if row["timezone"] != "UTC" or dt.tzinfo is not None:
@@ -24,8 +26,12 @@ def parse_report(content: bytes, start: datetime, until: datetime) -> list[Item]
         occurred = dt.replace(tzinfo=UTC)
         if not start <= occurred < until:
             continue
-        if not row["message_id"].isdigit() or not row["target_id"]:
-            raise ValueError("Missing Dialpad message or line identity")
+        if not row["message_id"].isdigit():
+            raise ValueError("Missing Dialpad message identity")
+        if not row["target_id"]:
+            # Without a line there is no owner to authorize readers against.
+            skipped += 1
+            continue
         # Despite the column name, this is the plain text field in the
         # authorized records export. Keep MMS references transient.
         items.append(
@@ -48,6 +54,10 @@ def parse_report(content: bytes, start: datetime, until: datetime) -> list[Item]
                 history=True,
             )
         )
+    if skipped > len(items):
+        raise ValueError("Missing Dialpad line identity")
+    if skipped:
+        logging.warning("dialpad texts skipped, no line in the export: %d", skipped)
     if items and not any(item.lines for item in items):
         raise ValueError("No SMS content in export, verify company export access")
     return sorted(items, key=lambda i: i.occurred)
