@@ -37,7 +37,7 @@ from psycopg.errors import UndefinedFunction, UndefinedTable
 from ci_core.db import Connection
 from ci_processing.embedding import Embedder
 from ci_retrieval import activity
-from ci_retrieval.identity import READER_ALL, Principal
+from ci_retrieval.identity import READER_ALL, READER_OWN, READER_RISKS, READER_SCOPED, Principal
 
 log = logging.getLogger(__name__)
 
@@ -111,10 +111,13 @@ class Authorization:
     # Risk-only callers (identity.READER_RISKS): every query is narrowed to
     # published project-risk emails, whichever tool or page asks.
     risk_only: bool = False
+    policy: str | None = None
+    mcp_rules: str | None = None
+    reader: str | None = None
 
     @property
     def empty(self) -> bool:
-        return not self.corpora and not self.own_mailbox
+        return not self.corpora and not self.own_mailbox and not self.policy
 
 
 @dataclass
@@ -161,6 +164,24 @@ def authorize(conn: Connection, principal: Principal) -> Authorization:
     auth = Authorization(
         [r["corpus_id"] for r in rows], principal.own_mailbox, risk_only=principal.risk_only
     )
+    policy = conn.execute(
+        "SELECT ci.reader_policy(%s) AS rules", (principal.oid.lower(),)
+    ).fetchone()
+    if policy and policy["rules"] is not None:
+        if not {READER_SCOPED, READER_OWN, READER_ALL, READER_RISKS}.intersection(principal.roles):
+            return Authorization([], None)
+        auth = Authorization(
+            [],
+            None,
+            risk_only=principal.risk_only,
+            policy=json.dumps(policy["rules"]) if policy["rules"] else None,
+            reader=principal.upn.lower() if principal.upn else None,
+        )
+    elif READER_SCOPED in principal.roles:
+        return Authorization([], None)
+    auth.mcp_rules = principal.mcp_rules
+    if auth.mcp_rules is not None:
+        auth.reader = principal.upn.lower() if principal.upn else None
     limits = conn.execute(
         "SELECT r.* FROM (SELECT to_regprocedure('ci.reader_restricted(text)') IS NOT NULL AS on_)"
         " o LEFT JOIN LATERAL ci.reader_restricted(%s) r ON o.on_",
@@ -178,16 +199,25 @@ def authorize(conn: Connection, principal: Principal) -> Authorization:
 # Applied to a row alias exposing corpus_id and communication_id. The last
 # parts apply per-reader limits (migration 0024) and risk-only access (only
 # published project-risk emails); they only ever narrow.
-_AUTH = """((
+_SCOPE_AUTH = """((CASE {email_shortcut} WHEN %(policy)s::jsonb IS NOT NULL THEN
+    ci.reads_item({a}.communication_id,%(policy)s::jsonb,%(reader)s::text,'email',%(risk_only)s)
+    ELSE (
     {a}.corpus_id = ANY(%(corpora)s::uuid[])
     OR (%(own)s::text IS NOT NULL AND EXISTS (
         SELECT 1 FROM published_email_messages own
-        WHERE own.communication_id = {a}.communication_id AND own.mailbox_address = %(own)s)))
+        WHERE own.communication_id = {a}.communication_id AND own.mailbox_address = %(own)s))) END)
+    AND (%(mcp)s::jsonb IS NULL OR ci.mcp_reads_item({a}.communication_id,%(mcp)s::jsonb,
+            %(reader)s::text,'email',%(risk_only)s))
     AND (%(limited)s::text IS NULL OR NOT ci.reader_hidden({a}.communication_id, %(limited)s))
     AND (NOT %(risk_only)s::boolean OR EXISTS (
         SELECT 1 FROM published_classifications ro
         WHERE ro.communication_id = {a}.communication_id
           AND ro.yes_labels && %(risk_only_labels)s::text[])))"""
+
+# Only set-based email functions that inner-join email_messages may skip the
+# per-item source lookup. All reader limits and risk filters still apply.
+_AUTH = _SCOPE_AUTH.replace("{email_shortcut}", "")
+_EMAIL_AUTH = _SCOPE_AUTH.replace("{email_shortcut}", "WHEN %(all_email)s THEN true")
 
 _FILTERS = """
     AND (%(mailbox)s::text IS NULL OR EXISTS (
@@ -304,6 +334,13 @@ _PUBLISHED = "(SELECT p.*, p.id AS communication_id FROM published_communication
 def _params(auth: Authorization, filters: Filters) -> dict[str, Any]:
     return {
         "corpora": auth.corpora,
+        "policy": auth.policy,
+        "mcp": auth.mcp_rules,
+        "all_email": bool(auth.policy)
+        and any(
+            g["source"] == "email" and g["mode"] == "all" for g in json.loads(auth.policy or "[]")
+        ),
+        "reader": auth.reader,
         "own": auth.own_mailbox,
         "limited": auth.restricted_reader,
         "risk_only": auth.risk_only,
@@ -418,14 +455,14 @@ def _allowed_ids(conn: Connection, auth: Authorization, filters: Filters) -> lis
         rows = conn.execute(
             "SELECT h.communication_id::text AS id"  # noqa: S608 - constants; values are bound
             " FROM published_ids(%(since)s::timestamptz, %(until)s::timestamptz) h"
-            f" WHERE {_AUTH.format(a='h')}"
+            f" WHERE {_EMAIL_AUTH.format(a='h')}"
             " AND (%(mailbox)s::text IS NULL OR h.mailbox_address = %(mailbox)s)",
             params,
         ).fetchall()
         return [r["id"] for r in rows]
     rows = conn.execute(
         f"SELECT h.communication_id::text AS id FROM {source} h"  # noqa: S608
-        f" WHERE {_AUTH.format(a='h')} {_row_filters('h')}",
+        f" WHERE {_EMAIL_AUTH.format(a='h')} {_row_filters('h')}",
         params,
     ).fetchall()
     return [r["id"] for r in rows]
@@ -527,18 +564,18 @@ _VEC_INDEX = """
     near AS MATERIALIZED (
         SELECT * FROM nearest_published_chunks(%(qv)s::vector, %(nearest)s::integer)),
     vec AS (
-        SELECT id, row_number() OVER (ORDER BY dist) AS r FROM (
+        SELECT id, row_number() OVER (ORDER BY dist, id) AS r FROM (
             SELECT near.id, near.dist FROM near
             WHERE {near_scope}
-            ORDER BY near.dist LIMIT %(n)s) v),"""
+            ORDER BY near.dist, near.id LIMIT %(n)s) v),"""
 _VEC_EXACT = """
     near AS (SELECT NULL::bigint AS scanned),
     vec AS (
-        SELECT id, row_number() OVER (ORDER BY dist) AS r FROM (
+        SELECT id, row_number() OVER (ORDER BY dist, id) AS r FROM (
             SELECT pc.id, pc.embedding <=> %(qv)s::vector AS dist
             FROM published_chunks pc
             WHERE {scope}
-            ORDER BY dist LIMIT %(n)s) v),"""
+            ORDER BY dist, pc.id LIMIT %(n)s) v),"""
 
 
 def _hybrid(conn: Connection, vec: str, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -550,11 +587,11 @@ def _hybrid(conn: Connection, vec: str, params: dict[str, Any]) -> list[dict[str
         f"""
         WITH {vec.format(scope=scope, near_scope=_scope("near") + _NEAR_KIND)}
         fts AS (
-            SELECT id, row_number() OVER (ORDER BY rank DESC) AS r FROM (
+            SELECT id, row_number() OVER (ORDER BY rank DESC, id) AS r FROM (
                 SELECT pc.id, ts_rank_cd(pc.tsv, tq) AS rank
                 FROM published_chunks pc, websearch_to_tsquery('english', %(q)s) tq
                 WHERE pc.tsv @@ tq AND {scope}
-                ORDER BY rank DESC LIMIT %(n)s) f),
+                ORDER BY rank DESC, pc.id LIMIT %(n)s) f),
         fused AS (
             SELECT id, sum(1.0 / (%(k)s + r)) AS score
             FROM (SELECT * FROM vec UNION ALL SELECT * FROM fts) u GROUP BY id)
@@ -569,7 +606,7 @@ def _hybrid(conn: Connection, vec: str, params: dict[str, Any]) -> list[dict[str
             LEFT JOIN published_email_attachments a
               ON a.communication_id = pc.communication_id
              AND a.native_attachment_id = pc.source_ref) x ON true
-        ORDER BY x.score DESC NULLS LAST
+        ORDER BY x.score DESC NULLS LAST, x.communication_id
         """,  # noqa: S608 - fragments are constants; values are bound parameters
         params,
     ).fetchall()
@@ -710,7 +747,14 @@ def outlook_links(conn: Connection, principal: Principal, items: Sequence[Any]) 
 
     me = (principal.upn or "").strip().lower()
     others = [i for i in items if (get(i, "mailbox") or "").lower() != me]
-    if not me or not others:
+    # Never substitute a different mailbox copy for a policy-scoped reader.
+    managed = (
+        others
+        and conn.execute(
+            "SELECT ci.reader_policy(%s) IS NOT NULL AS managed", (principal.oid.lower(),)
+        ).fetchone()
+    )
+    if not me or not others or (managed and managed["managed"]):
         for i in others:
             put(i, None)
         return
@@ -835,7 +879,7 @@ def search(
     )
     conn.commit()
     mark = time.monotonic()
-    covered = coverage(conn)
+    covered = {} if auth.policy or auth.mcp_rules else coverage(conn)
     timings["coverage"] = time.monotonic() - mark
     # Timings, path and counts only: never the query text.
     log.info(
@@ -1096,7 +1140,7 @@ def _listing_rows(
         return f"""
         SELECT {_LIST_COLUMNS}
         FROM {as_views(rows_source(wanted, since))}
-        WHERE {_AUTH.format(a="pc")} {_row_filters("pc")} {extra_where}
+        WHERE {_EMAIL_AUTH.format(a="pc")} {_row_filters("pc")} {extra_where}
         ORDER BY pc.occurred_at DESC, pc.communication_id
         LIMIT %(fetch)s"""  # noqa: S608 - fragments are constants; values are bound parameters
 
@@ -1188,7 +1232,7 @@ def _listing_rows_paged(
     LEFT JOIN LATERAL (
         SELECT {_LIST_COLUMNS}
         FROM {as_views("page")}
-        WHERE {_AUTH.format(a="pc")} {_row_filters("pc")} {labelled} {extra_where}) x ON true
+        WHERE {_EMAIL_AUTH.format(a="pc")} {_row_filters("pc")} {labelled} {extra_where}) x ON true
     ORDER BY x.occurred_at DESC NULLS LAST, x.communication_id::uuid"""  # noqa: S608 - fragments are constants; values are bound parameters
 
     params = _params(auth, filters) | extra | {"src_labels": wanted, "only_ids": None}
@@ -1441,7 +1485,7 @@ def list_processed(
         "results": items,
         "has_more": not exhausted,
         "next_cursor": encode_cursor(position[0], position[1]),
-        "coverage": coverage(conn),
+        "coverage": {} if principal.mcp_rules else coverage(conn),
     }
 
 
@@ -1599,7 +1643,7 @@ def list_email(
         "results": items,
         "offset": offset,
         "has_more": more,
-        "coverage": coverage(conn),
+        "coverage": {} if principal.mcp_rules else coverage(conn),
     }
 
 
@@ -1887,7 +1931,7 @@ def list_actionable(
         "actions": actions,
         "possible": possible,
         "risks": risks,
-        "coverage": coverage(conn),
+        "coverage": {} if principal.mcp_rules else coverage(conn),
     }
 
 
@@ -1908,11 +1952,27 @@ def attachment_file(
             f" AND a.original_stored AND {_AUTH.format(a='a')} LIMIT 1",
             _params(auth, Filters()) | {"id": communication_id, "file": file_id},
         ).fetchone()
+    if (
+        row is None
+        and auth.policy
+        and not principal.risk_only
+        and _UUID.fullmatch(communication_id)
+    ):
+        from ci_retrieval import conversations
+
+        row = next(
+            iter(conversations.stored_files(conn, principal, communication_id, file_id)), None
+        )
     _audit(
         conn,
         principal,
         "get_attachment",
-        {"found": row is not None, "result_ids": [communication_id], "file": file_id},
+        {
+            "found": row is not None,
+            "result_ids": [communication_id] if row else [],
+            "providers": [row.get("provider", "email")] if row else [],
+            "file": file_id,
+        },
     )
     conn.commit()
     return dict(row) if row else None

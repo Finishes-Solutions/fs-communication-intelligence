@@ -109,12 +109,28 @@ _RETURNED = """(SELECT coalesce(sum(jsonb_array_length(v.value)), 0)::int
      WHERE jsonb_typeof(v.value) = 'array' AND v.key LIKE '%%\\_ids')"""
 
 
+# The entry point (console, tool or link) is independent of the communication
+# provider. Older untagged multi-source actions must not be reported as mail.
+_PROVIDERS = """CASE
+ WHEN jsonb_array_length(e.details->'providers')>0 THEN e.details->'providers'
+ WHEN e.request->'args'->>'source' IN ('teams','dialpad','fireflies','email')
+    THEN jsonb_build_array(e.request->'args'->>'source')
+ WHEN e.action='read_meeting' THEN '["fireflies"]'::jsonb
+ WHEN e.action IN ('read_transcript','export_transcript','summarize_call') THEN '["dialpad"]'::jsonb
+ WHEN e.action IN ('read_conversation','search_conversations','conversation_risks',
+     'list_project_signals','mcp_denied','activity_records','list_conversation_files',
+     'thread_analytics','search_thread','browse_thread_files',
+     'file_link_download','get_attachment') OR left(e.action,7)='shared_' THEN '[]'::jsonb
+ ELSE '["email"]'::jsonb END"""
+
+
 def events(
     conn: Connection,
     *,
     person: str | None = None,
     action: str | None = None,
     source: str | None = None,
+    provider: str | None = None,
     since: Any = None,
     until: Any = None,
     words: str | None = None,
@@ -128,9 +144,11 @@ def events(
     rows = conn.execute(
         "SELECT e.id, e.occurred_at, e.actor_id, e.action, e.source, e.request,"  # noqa: S608 - constants; values are bound
         f" {_ADDRESS.format(id='e.actor_id')} AS address, {_RETURNED} AS returned,"
-        " e.details->>'found' AS found,"
+        f" ({_PROVIDERS}) AS providers, e.details->>'found' AS found,"
+        " coalesce((e.details->>'count')::integer,0) AS total,"
         " jsonb_array_length(coalesce(e.details->'result_ids', '[]'::jsonb)) AS emails"
         " FROM audit_events e WHERE e.actor_type = 'user'"
+        f" AND (%(provider)s::text IS NULL OR ({_PROVIDERS}) ? %(provider)s::text)"
         " AND (%(person)s::text IS NULL OR e.actor_id = %(person)s)"
         " AND (%(action)s::text IS NULL OR e.action = %(action)s)"
         " AND (%(source)s::text IS NULL OR e.source = %(source)s"
@@ -142,6 +160,7 @@ def events(
         " ORDER BY e.occurred_at DESC, e.id DESC LIMIT %(limit)s OFFSET %(offset)s",
         {
             "person": person or None,
+            "provider": provider or None,
             "action": action or None,
             "source": source or None,
             "since": since,
@@ -160,8 +179,10 @@ def people(conn: Connection, days: int = 90) -> list[dict[str, Any]]:
         "SELECT a.actor_id, a.calls, a.searches, a.opened, a.last_at,"  # noqa: S608 - constants; values are bound
         f" {_ADDRESS.format(id='a.actor_id')} AS address FROM ("
         "  SELECT actor_id, count(*) AS calls, max(occurred_at) AS last_at,"
-        "         count(*) FILTER (WHERE action = 'search') AS searches,"
-        "         count(*) FILTER (WHERE action = 'get_email') AS opened"
+        "         count(*) FILTER (WHERE action IN ('search','search_conversations',"
+        "          'search_thread')) AS searches,"
+        "         count(*) FILTER (WHERE action IN ('get_email','read_conversation',"
+        "          'get_thread','read_transcript','get_attachment')) AS opened"
         "  FROM audit_events WHERE actor_type = 'user'"
         "    AND occurred_at >= now() - make_interval(days => %s)"
         "  GROUP BY actor_id) a ORDER BY a.last_at DESC",

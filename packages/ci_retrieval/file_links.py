@@ -88,6 +88,7 @@ def sign(link: Link, secret: bytes) -> str:
             "o": link.principal.oid,
             "u": link.principal.upn,
             "r": list(link.principal.roles),
+            "tool": link.principal.mcp_tool,
             "x": link.expires_at,
         },
         separators=(",", ":"),
@@ -110,7 +111,9 @@ def verify(token: str, secret: bytes, *, now: float | None = None) -> Link | Non
             kind=data["k"],
             communication_id=str(data["c"]),
             item=str(data["i"]),
-            principal=Principal(str(data["o"]), data.get("u"), tuple(data.get("r") or ())),
+            principal=Principal(
+                str(data["o"]), data.get("u"), tuple(data.get("r") or ()), data.get("tool")
+            ),
             expires_at=int(data["x"]),
         )
     except ValueError, KeyError, TypeError:

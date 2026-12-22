@@ -75,6 +75,10 @@ The database comes from the standard ``PG*`` environment variables; locally,
     ci people set chuck_sr --name "Chuck Sr." --address chuckc@finishesetc.net
                   [--role TEXT] [--not-to-confuse TEXT] [--disable]
 
+    ci conversations all enable --actor OPERATOR
+    ci conversations teams|fireflies|dialpad history|live|reconcile|status
+    ci conversations dialpad sms --file PATH  import historical message bodies for search
+
 Production changes (``--dataset production``, ``mode set production``) also
 need ``--confirm-production``.
 """
@@ -93,6 +97,7 @@ import psycopg
 
 from ci_cli import pipeline
 from ci_cli.seed import seed
+from ci_conversations import sync
 from ci_core import ops
 from ci_core.db import Connection, connect
 from ci_core.operator import (
@@ -349,6 +354,7 @@ def _parser() -> argparse.ArgumentParser:
     backfill_action.add_parser("status", help="windows per state and the one running")
     backfill_action.add_parser("cancel", help="drop the pending windows")
     backfill_action.add_parser("retry-failed", help="put failed windows back to pending")
+    sync.add_parser(sub)
     return parser
 
 
@@ -709,6 +715,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command in _STANDALONE:
             _STANDALONE[args.command](args)
+        elif args.command == "conversations":
+            sync.run(args)
         elif args.command == "stats":
             pipeline.stats()
         elif args.command == "mcp":

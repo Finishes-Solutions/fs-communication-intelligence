@@ -19,6 +19,7 @@ from ci_core.db import Connection
 from ci_retrieval.identity import Principal
 from ci_retrieval.search import (
     _AUTH,
+    _EMAIL_AUTH,
     _PUBLISHED,
     ACTION_LABELS,
     ACTION_RULE_WHERE,
@@ -127,7 +128,7 @@ def _messages_fast(extra_where: str, source: str, keep_copies: bool = False) -> 
                NULL::text AS risk_impact, NULL::text AS risk_likelihood,
                NULL::text AS risk_reason
         FROM {as_views(source)}
-        WHERE {_AUTH.format(a="pc")} {_row_filters("pc")} {extra_where}
+        WHERE {_EMAIL_AUTH.format(a="pc")} {_row_filters("pc")} {extra_where}
         ORDER BY coalesce(pc.internet_message_id, pc.communication_id::text),
                  coalesce(pc.content_fingerprint, ''){copy}, pc.occurred_at DESC,
                  pc.communication_id
@@ -382,7 +383,7 @@ _RISK_ROWS = f"""
            h.properties, h.entities, h.attachments, h.risk_impact, h.risk_likelihood,
            h.risk_reason
     FROM published_labelled(%(risk_labels)s::text[], %(since)s, %(until)s) h
-    WHERE {_AUTH.format(a="h")}
+    WHERE {_EMAIL_AUTH.format(a="h")}
       AND h.occurred_at >= %(since)s AND h.occurred_at < %(until)s
       AND (%(mailbox)s::text IS NULL OR h.mailbox_address = %(mailbox)s)
     ORDER BY coalesce(h.internet_message_id, h.communication_id::text),

@@ -234,6 +234,9 @@ def test_tools_use_the_callers_identity(app: Any) -> None:
         client.post("/mcp", json=INIT, headers=headers)
         listed = client.post("/mcp", json=rpc("tools/list", {}, 3), headers=headers).json()
         assert {t["name"] for t in listed["result"]["tools"]} == {
+            "search_communications",
+            "list_project_signals",
+            "conversation_risks",
             "search_email",
             "get_email",
             "get_attachment",
@@ -250,6 +253,9 @@ def test_tools_use_the_callers_identity(app: Any) -> None:
             "get_download_links",
             "get_file",
         }
+        for name in ("search_communications", "list_project_signals"):
+            assert call_tool(client, token(), name, {})["results"] == []
+        assert call_tool(client, token(), "conversation_risks", {})["recent_count"] == 0
         report = call_tool(
             client,
             token(),
@@ -305,7 +311,7 @@ def test_served_through_the_azure_functions_adapter(app: Any) -> None:
 
     anonymous, signed, tools = asyncio.run(scenario())
     assert (anonymous, signed) == (401, 200)
-    assert len(tools["result"]["tools"]) == 15
+    assert len(tools["result"]["tools"]) == 18
 
 
 def test_listening_connections_are_declined_at_once(app: Any) -> None:
@@ -365,7 +371,7 @@ def test_listening_connections_are_declined_at_once(app: Any) -> None:
             assert json.loads(listen.get_body())["error"]["code"] == -32601
             # Ordinary requests are unchanged on both.
             tools = await call("tools/list", {})
-            assert len(json.loads(tools.get_body())["result"]["tools"]) == 15
+            assert len(json.loads(tools.get_body())["result"]["tools"]) == 18
             assert (await send("POST", INIT, token())).status_code == 200
         finally:
             await middleware.notify_shutdown()  # type: ignore[no-untyped-call]
@@ -888,3 +894,62 @@ def test_what_was_asked_is_not_recorded_when_turned_off(database_ready: str) -> 
         call_tool(client, token(oid="quiet-oid"), "search_email", {"query": "private words"})
     rows = audit_rows(database_ready, "quiet-oid")
     assert [(r["action"], r["source"], r["request"]) for r in rows] == [("search", "mcp", None)]
+
+
+def test_mcp_limits_apply_per_tool_and_do_not_expand_the_console(
+    app: Any, database_ready: str
+) -> None:
+    from uuid import uuid4
+
+    from ci_admin.permissions import save
+    from ci_retrieval import search
+    from ci_retrieval.identity import Principal
+
+    admin = Principal(str(uuid4()), "admin@example.org")
+    reader = Principal(str(uuid4()), "person@example.org", (READER_ALL,))
+    bearer = token(oid=reader.oid, preferred_username=reader.upn)
+    with connect(dbname=database_ready, role="ci_search") as c:
+        mail = search.list_email(c, reader, limit=100)["results"]
+    mailboxes = sorted({x["mailbox"] for x in mail})
+    assert len(mailboxes) > 1
+    group = {
+        "name": "project agents",
+        "channel": "mcp",
+        "members": [reader.oid],
+        "revision": 0,
+        "policy_key": "group:" + str(uuid4()),
+        "tools": ["list_email"],
+        "grants": [{"source": "email", "mode": "account", "values": mailboxes[:1]}],
+    }
+    group2 = {
+        **group,
+        "policy_key": "group:" + str(uuid4()),
+        "tools": ["get_email"],
+        "grants": [{"source": "email", "mode": "account", "values": mailboxes[1:]}],
+    }
+    with connect(dbname=database_ready, role="ci_operator") as c:
+        save(c, admin, group)
+        save(c, admin, group2)
+    with TestClient(app, base_url=BASE) as client:
+        listed = call_tool(client, bearer, "list_email", {"since": "2026-10-01"})
+        assert {r["mailbox"] for r in listed["results"]} == {mailboxes[0]}
+        assert not listed["coverage"]
+        mid = listed["results"][0]["communication_id"]
+        denied = call_tool(client, bearer, "get_email", {"communication_id": mid})
+        assert not denied.get("found")
+        for name, args in [
+            ("search_email", {"query": "payment"}),
+            ("get_file", {"communication_id": mid, "file_id": "a" * 64}),
+            ("get_download_links", {"communication_ids": [mid]}),
+            ("get_file_links", {"communication_ids": [mid]}),
+            ("export_email", {"communication_id": mid}),
+            ("list_project_signals", {}),
+        ]:
+            assert call_tool(client, bearer, name, args)["error"] == "mcp_access_denied"
+        with connect(dbname=database_ready, role="ci_operator") as c:
+            save(c, admin, {**group, "policy_key": "person:" + reader.oid, "tools": []})
+        assert call_tool(client, bearer, "list_email", {})["error"] == "mcp_access_denied"
+    with connect(dbname=database_ready, role="ci_search") as c:
+        assert {r["mailbox"] for r in search.list_email(c, reader, limit=100)["results"]} == set(
+            mailboxes
+        )

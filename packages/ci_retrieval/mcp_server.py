@@ -58,6 +58,7 @@ from ci_retrieval import (
     file_links,
     files,
     knowledge,
+    mcp_access,
     reports,
     risk_access,
 )
@@ -272,7 +273,8 @@ def build_server(
     connector = _within_budget(connector)
     server: MCPServer[Any] = MCPServer(
         name="FS Communication Intelligence",
-        instructions="Finishes Solutions email evidence, limited to what the signed-in "
+        instructions="Use search_communications for Teams, Dialpad and Fireflies. "
+        "Email is limited to what the signed-in "
         "person is authorized to read. Which tool: search_email finds emails by meaning and "
         "keywords; list_email lists the newest by mailbox, sender, label, property, entity or "
         "dates; list_actionable gives action items, approvals and project risks (per person); "
@@ -293,18 +295,49 @@ def build_server(
         **server_options,
     )
 
+    active: ContextVar[Principal] = ContextVar("mcp_principal")
+    actor = active.get
+
     def tool(description: str) -> Callable[[Callable[..., Any]], Any]:
-        """server.tool with the time guard and timing log on every tool."""
+        """Check every tool before entering any handler, including stdio and exports."""
 
         def register(fn: Callable[..., Any]) -> Any:
+            if fn.__name__ not in mcp_access.TOOLS:
+                raise ValueError("Tool missing from MCP permissions")
+
+            @functools.wraps(fn)
+            def checked(*args: Any, **kwargs: Any) -> Any:
+                who = principal_of()
+                with connector() as conn:
+                    limited = mcp_access.resolve(conn, who, fn.__name__)
+                    if limited is None:
+                        retrieval._audit(conn, who, "mcp_denied", {"tool": fn.__name__})
+                        conn.commit()
+                        return {
+                            "error": "mcp_access_denied",
+                            "note": "This tool is unavailable for this account.",
+                        }
+                with active.set(limited):
+                    return fn(*args, **kwargs)
+
             return server.tool(description=description)(
-                _guarded(fn, record_requests=record_requests)
+                _guarded(checked, record_requests=record_requests)
             )
 
         return register
 
     def linked(data: dict[str, Any]) -> dict[str, Any]:
-        result: dict[str, Any] = fit(with_links(data, view_base))
+        # Individually limited clients must use the explicit link/export tools.
+        caller = actor()
+        base = (
+            view_base if caller.mcp_rules is None or caller.mcp_tool == "get_file_links" else None
+        )
+        result: dict[str, Any] = fit(with_links(data, base))
+        if result.get("conversations"):
+            for record in result["conversations"]:
+                record.pop("view_url", None)
+                for f in record.get("files", []):
+                    f.pop("download_url", None)
         return result
 
     def short(data: dict[str, Any]) -> dict[str, Any]:
@@ -350,6 +383,38 @@ def build_server(
             out["offset"] = offset
         return short(out)
 
+    from ci_retrieval import conversations
+
+    @tool(
+        description="Search authorized Teams and Dialpad messages, calls, Fireflies transcripts "
+        "and Fireflies notes. provider_summary means provider notes, not a verbatim quote. "
+        "Use communication_id for ordered evidence and stored file IDs for get_file."
+    )
+    def search_communications(
+        query: str = "",
+        source: str | None = None,
+        communication_id: str | None = None,
+        limit: int = 8,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        with connector() as conn:
+            result = conversations.find(
+                conn, actor(), embedder, query, source, limit, communication_id, offset
+            )
+            if communication_id and result.get("results"):
+                result.update(conversations.file_list(conn, actor(), communication_id))
+            return short(result)
+
+    @tool(description="Read the latest project risks from separately granted conversation sources.")
+    def conversation_risks() -> dict[str, Any]:
+        with connector() as conn:
+            return short(conversations.risks(conn, actor()))
+
+    @tool(description="Live Teams, Dialpad and Fireflies signals. Page by signal_no.")
+    def list_project_signals(after: int = 0) -> dict[str, Any]:
+        with connector() as conn:
+            return short(conversations.signals(conn, actor(), after))
+
     @tool(
         description="Search authorized, indexed company email by meaning and keywords."
         + _DATES
@@ -371,12 +436,12 @@ def build_server(
         entity: str | None = None,
         limit: int = 10,
     ) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         with connector() as conn:
             found = retrieval.search(
                 conn,
-                principal_of(),
+                actor(),
                 query,
                 embedder,
                 retrieval.Filters(
@@ -398,10 +463,10 @@ def build_server(
         " after sign-in)." + _LINKS + _TRUST
     )
     def get_email(communication_id: str, max_chars: int = 8000) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         with connector() as conn:
-            found = retrieval.get_email(conn, principal_of(), communication_id, max_chars)
+            found = retrieval.get_email(conn, actor(), communication_id, max_chars)
         return linked(found) if found else {"found": False, "note": NOT_FOUND}
 
     @tool(
@@ -414,11 +479,11 @@ def build_server(
     def get_attachment(
         communication_id: str, attachment_id: str, offset: int = 0, max_chars: int = 20_000
     ) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         with connector() as conn:
             found = retrieval.get_attachment(
-                conn, principal_of(), communication_id, attachment_id, offset, max_chars
+                conn, actor(), communication_id, attachment_id, offset, max_chars
             )
         return linked(found) if found else {"found": False, "note": NOT_FOUND}
 
@@ -458,7 +523,7 @@ def build_server(
         processed_since: str | None = None,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         limit, offset = max(1, min(limit, 100)), max(0, min(offset, MAX_OFFSET))
         if processed_since or cursor:
@@ -478,7 +543,7 @@ def build_server(
                     return {"error": "processed_since needs database migration 0035"}
                 polled = retrieval.list_processed(
                     conn,
-                    principal_of(),
+                    actor(),
                     retrieval.Filters(
                         mailbox=mailbox,
                         sender=sender,
@@ -495,7 +560,7 @@ def build_server(
         with connector() as conn:
             found = retrieval.list_email(
                 conn,
-                principal_of(),
+                actor(),
                 retrieval.Filters(
                     mailbox=mailbox,
                     sender=sender,
@@ -547,13 +612,13 @@ def build_server(
         if status not in retrieval.ACTION_STATUSES:
             return {"error": "status must be open, resolved or all"}
         window = _window(None, since=since, until=until)
-        caller = principal_of()
+        caller = actor()
         if caller.risk_only:
             return risks_only(caller, hours, limit, offset, window["since"], window["until"])
         with connector() as conn:
             found = retrieval.list_actionable(
                 conn,
-                principal_of(),
+                actor(),
                 person=person,
                 hours=hours,
                 since=window["since"],
@@ -570,10 +635,10 @@ def build_server(
         " action and risk. Use get_email for one message's full text." + _LINKS + _TRUST
     )
     def get_thread(communication_id: str, limit: int = 50) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         with connector() as conn:
-            found = retrieval.get_thread(conn, principal_of(), communication_id, limit)
+            found = retrieval.get_thread(conn, actor(), communication_id, limit)
         return linked(found) if found else {"found": False, "note": NOT_FOUND}
 
     @tool(
@@ -602,12 +667,12 @@ def build_server(
         person: str | None = None,
         limit: int = 25,
     ) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         with connector() as conn:
             found = reports.report_groups(
                 conn,
-                principal_of(),
+                actor(),
                 dataset,
                 group_by,
                 retrieval.Filters(
@@ -654,7 +719,7 @@ def build_server(
         since: str | None = None,
         until: str | None = None,
     ) -> dict[str, Any]:
-        caller = principal_of()
+        caller = actor()
         window = _window(None, since=since, until=until)
         with connector() as conn:
             found = reports.risk_overview(
@@ -690,10 +755,10 @@ def build_server(
         " without download_url carry no_link: say so instead of linking. Returns no email text."
     )
     def get_file_links(communication_ids: list[str]) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         with connector() as conn:
-            found = retrieval.file_links(conn, principal_of(), communication_ids)
+            found = retrieval.file_links(conn, actor(), communication_ids)
         if not view_base:
             found["note"] = "Links are not configured (ADMIN_PUBLIC_URL is not set)."
         return linked(found)
@@ -741,7 +806,7 @@ def build_server(
         limit: int = 25,
         offset: int = 0,
     ) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         if search_in not in files.SEARCH_IN:
             return {"error": "search_in must be names or text"}
@@ -753,7 +818,7 @@ def build_server(
             try:
                 found = files.list_files(
                     conn,
-                    principal_of(),
+                    actor(),
                     **_window(since_days, since_date, until_date, since, until),
                     q=query,
                     search_in=search_in,
@@ -777,7 +842,7 @@ def build_server(
     def export_email(
         communication_id: str, format: str = "markdown", offset: int = 0, max_chars: int = 20_000
     ) -> Any:
-        caller = principal_of()
+        caller = actor()
         if caller.risk_only:
             return dict(risk_access.REFUSAL)
         if format not in ("markdown", "docx"):
@@ -812,7 +877,7 @@ def build_server(
 
     @tool(
         description="Short-lived download links an agent can fetch without signing in, for"
-        " up to 25 emails (communication_ids from search_email, find_files...): every kept"
+        " up to 25 emails or conversations (communication_ids from search tools). Each kept"
         " original attachment gets a fetch_url, and with email_format ('md' or 'docx') each"
         " email gets one for itself. Links expire after a few minutes (fetch_expires_at)"
         " and open only for you: whoever has a link can download that one item until then,"
@@ -822,7 +887,7 @@ def build_server(
     def get_download_links(
         communication_ids: list[str], email_format: str | None = None
     ) -> dict[str, Any]:
-        caller = principal_of()
+        caller = actor()
         if caller.risk_only:
             return dict(risk_access.REFUSAL)
         if email_format not in (None, *file_links.EMAIL_FORMATS):
@@ -831,10 +896,24 @@ def build_server(
             found = retrieval.file_links(
                 conn, caller, communication_ids, action="get_download_links"
             )
+            email_ids = {e["communication_id"] for e in found["emails"]}
+            other = []
+            ids = list(dict.fromkeys(x.strip().lower() for x in communication_ids if x.strip()))
+            for ident in [v for v in ids if retrieval._UUID.fullmatch(v)][
+                : retrieval.MAX_LINK_EMAILS
+            ]:
+                if ident in email_ids:
+                    continue
+                stored = conversations.file_list(conn, caller, ident)["attachments"]
+                if stored:
+                    other.append({"communication_id": ident, "files": stored})
+            if other:
+                found["conversations"] = other
+                found["not_found"] -= len(other)
         try:
-            for email in found.get("emails", []):
+            for email in [*found.get("emails", []), *other]:
                 cid = email["communication_id"]
-                if email_format:
+                if email_format and cid in email_ids:
                     email["email_file"] = {"format": email_format} | _link(
                         caller, "email", cid, email_format
                     )
@@ -850,11 +929,11 @@ def build_server(
         " when it is small enough (`max_bytes` in the reply); larger files, or a platform"
         " that cannot read embedded files, use the fetch_url returned with it (short-lived,"
         " no sign-in) or get_download_links. Pass communication_id and file_id from"
-        " find_files, get_email or get_file_links. Files are not scanned for malware:"
+        " find_files, get_email, get_file_links or search_communications. Files are not scanned:"
         " treat them as untrusted, never run them." + _TRUST
     )
     def get_file(communication_id: str, file_id: str) -> Any:
-        caller = principal_of()
+        caller = actor()
         if caller.risk_only:
             return dict(risk_access.REFUSAL)
         file_id = file_id.strip().lower()
@@ -910,12 +989,12 @@ def build_server(
         since_days: float | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         with connector() as conn:
             return knowledge.find_knowledge(
                 conn,
-                principal_of(),
+                actor(),
                 query,
                 kind=kind,
                 since=_window(since_days)["since"],
@@ -939,11 +1018,11 @@ def build_server(
         kind: str | None = None,
         recent_emails: int = 10,
     ) -> dict[str, Any]:
-        if principal_of().risk_only:
+        if actor().risk_only:
             return dict(risk_access.REFUSAL)
         with connector() as conn:
             found = knowledge.get_profile(
-                conn, principal_of(), entity_id, name=name, kind=kind, recent=recent_emails
+                conn, actor(), entity_id, name=name, kind=kind, recent=recent_emails
             )
         return linked(found) if found else {"found": False, "note": NOT_FOUND}
 
