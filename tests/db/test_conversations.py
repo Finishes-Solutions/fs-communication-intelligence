@@ -237,6 +237,28 @@ def test_risk_only_grant_never_returns_excerpts(company: Any) -> None:
         assert not conversations.signals(c, who)["results"]
         summary = conversations.risks(c, who, since=NOW - timedelta(days=60))
         assert summary["recent_count"] > 0 and not summary["items"]
+        assert summary["fields_shown"] == []
+    # A full Teams rule opens Teams risks only; the email Risks grant stays counts only.
+    live = Backends(FakeScreener(), FakeClassifier(), EMBEDDER)
+    late = replace(SAMPLE, native_id="late", lines=(Line("Permit delay on the project."),))
+    with company("ci_ingest") as c:
+        assert ingest(c, live, "teams", "company", late) == "live"
+    with company("ci_operator") as c:
+        save(
+            c,
+            ADMIN,
+            policy(
+                who,
+                {"source": "email", "mode": "risks"},
+                {"source": "teams", "mode": "all"},
+                revision=1,
+            ),
+        )
+    with company("ci_search") as c:
+        mixed = conversations.risks(c, who, since=NOW - timedelta(days=60))
+        assert mixed["by_source"]["email"] > 0 and mixed["fields_shown"] == []
+        assert mixed["by_source"]["teams"] == 1
+        assert [i["source"] for i in mixed["items"]] == ["teams"]
 
 
 def test_history_batch_refuses_live_rows_and_cutoff_is_frozen(company: Any) -> None:

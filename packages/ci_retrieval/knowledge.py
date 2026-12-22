@@ -23,7 +23,7 @@ from ci_processing.knowledge import ENTITY_KINDS, SINGLE_ROLES, fold
 from ci_retrieval import sources
 from ci_retrieval.identity import Principal
 from ci_retrieval.search import (
-    _AUTH,
+    _EMAIL_AUTH,
     NO_FILTERS,
     Filters,
     _audit,
@@ -42,6 +42,8 @@ KNOWLEDGE_NOTE = (
 )
 ACTIVITY_LABELS = ("project_risk", "action_required", "approval_required", "invoice_receipt")
 
+# Every source below joins email_messages, so a reader whose rules allow all email
+# skips the per-email rule lookup (_EMAIL_AUTH); limits still apply to each row.
 # Mentions the caller may read; one row per (message copy, entity). `msg` counts
 # copies of one message in several mailboxes once.
 _MENTIONS = """
@@ -111,14 +113,14 @@ class _Source:
         """The caller's authorized mentions, at least of every entry that matches %(q)s
         (all entries before migration 0043: the caller still compares the names)."""
         if self.matching:
-            return _MENTIONS_MATCHING.format(auth=_AUTH.format(a="km"))
+            return _MENTIONS_MATCHING.format(auth=_EMAIL_AUTH.format(a="km"))
         return self.mentions()
 
     def mentions(self, *, roots: str | None = None, near: bool = False, kinds: bool = False) -> str:
         """The caller's authorized mentions, of the entries in the bigint[] SQL
         expression ``roots``, or (``near``) of all entries in the messages that
         mention %(id)s, optionally only of %(kinds)s; %(kind)s and %(since)s apply."""
-        auth = _AUTH.format(a="km")
+        auth = _EMAIL_AUTH.format(a="km")
         if self.fast:
             return _MENTIONS_OF.format(
                 roots=roots or "NULL",
@@ -141,7 +143,7 @@ class _Source:
         if self.fast:
             return f"""
             SELECT k.* FROM published_kg_relations_of(%(ids)s::bigint[]) k
-            WHERE {_AUTH.format(a="k")}"""  # noqa: S608 - constant fragments
+            WHERE {_EMAIL_AUTH.format(a="k")}"""  # noqa: S608 - constant fragments
         return f"""
             SELECT k.subject_id, k.relation, k.role, k.object_id, k.evidence, k.occurred_at,
                    k.communication_id,
@@ -152,7 +154,7 @@ class _Source:
             FROM published_kg_relations k
             JOIN published_email_messages em ON em.communication_id = k.communication_id
             WHERE (k.subject_id = ANY(%(ids)s) OR k.object_id = ANY(%(ids)s))
-              AND {_AUTH.format(a="k")}"""  # noqa: S608 - constant fragments
+              AND {_EMAIL_AUTH.format(a="k")}"""  # noqa: S608 - constant fragments
 
 
 # Messages per entity: distinct messages counted by grouping (entity, message)

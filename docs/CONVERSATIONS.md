@@ -79,7 +79,7 @@ AI agents (Claude, ChatGPT, Copilot, AMP) reach the four sources through the sam
 | `search_communications` | Search by meaning and words, with `source`, `kind`, `person` (name, address or phone number of a sender or recipient), `department` and `since`/`until`. An empty query lists the newest. |
 | `get_thread` | A chat or text conversation around a message (`direction` `before`/`after` pages on), or a whole call or meeting with its notes (`offset` reads on). |
 | `list_actionable` | Action items and risks. Always `open`: the resolution check reads email replies only. For a person with a profile, items naming their address are in `possible`, because the per-person check reads email only. |
-| `risk_overview`, `conversation_risks` | Counted by source. Never rated, so they are `unrated` in the matrix. `conversation_risks` covers 30 days unless told otherwise. |
+| `risk_overview`, `conversation_risks` | Counted by source. Never rated, so they are `unrated` in the matrix. `conversation_risks` covers 30 days unless told otherwise, and shows a risk in full only when the reader may also open the record; through a **Risks only** rule it shows the fields chosen for that person. |
 | `email_stats` | Counts with `by_source` in every group, and `group_by=source`. Mailbox groups are email only. |
 | `find_files` | Files sent in chats and texts, and stored transcripts, by name, sender, project or company. The text inside these files is not indexed. |
 | `find_knowledge`, `get_profile` | `conversation_results` and `conversation_activity`: people, properties, companies and meetings, counted at the time of the call. The knowledge base itself still learns from email only. |
@@ -90,7 +90,7 @@ Records from before a source was switched on are searchable and count in totals,
 
 Long periods in `find_files` are read newest part first. If the time runs out, `email_searched_since` says how far back the email files were read.
 
-**Speed (2026-12-22, dev server, measured from a Mac).** `conversation_risks` timed out because PostgreSQL read the classification of every email to find a few conversations; it now takes about 3 seconds. Migration 0058 looks up call summaries and conversation files by key: one call's transcript took 28 seconds (also in the console), its summaries now 0.1 second. A year of files without search words took 45 seconds and now about 13. Tested on synthetic records; how well agents use the combined answers is unmeasured.
+**Speed (2026-12-22, dev server, measured from a Mac).** `conversation_risks` timed out because PostgreSQL read the classification of every email to find a few conversations; it now takes about 3 seconds. Migration 0058 looks up call summaries and conversation files by key: one call's transcript took 28 seconds (also in the console), its summaries now 0.1 second. A year of files without search words took 45 seconds and now about 13. `get_profile` checked access rules once per mention and ran over 2 minutes for a reader whose rules allow all email; it now takes 13 to 29 seconds for the properties tried. Tested on synthetic records; how well agents use the combined answers is unmeasured.
 
 ## Provisioning
 
