@@ -210,6 +210,9 @@ const ICONS = {
   up: ["m18 15-6-6-6 6"],
   down: ["m6 9 6 6 6-6"],
   right: ["M5 12h14","m12 5 7 7-7 7"],
+  back: ["m15 18-6-6 6-6"],
+  menu: ["M4 6h16", "M4 12h16", "M4 18h16"],
+  filter: ["M4 7h16", "M7 12h10", "M10 17h4"],
 };
 function icon(name) {
   const ns = "http://www.w3.org/2000/svg";
@@ -230,6 +233,28 @@ const pageParams = () => new URLSearchParams(location.search);
 // The page being shown. Navigating away aborts its pending reads, so a slow page
 // can't replace the one the user moved on to.
 let current = { path: null, ctl: new AbortController(), shown: false, done: true };
+// On a phone or tablet a list and its detail take turns on the screen. Opening an item
+// adds a history step, so the device's own Back returns to the same place in the list.
+let reading = null;
+function startReading(box, viaTap = true) {
+  if (!box || reading || !matchMedia("(max-width: 1100px)").matches) return;
+  const y = window.scrollY;
+  if (viaTap) history.pushState({ reading: true }, "");
+  const back = box.classList.contains("inbox")
+    ? h("button", { class: "btn sm read-back", type: "button", onclick: stopReading }, icon("back"), "Back to list") : null;
+  if (back) box.prepend(back);
+  box.classList.add("is-reading");
+  document.body.classList.add("reading");
+  reading = { viaTap, close() {
+    reading = null; back?.remove();
+    box.classList.remove("is-reading"); document.body.classList.remove("reading");
+    window.scrollTo(0, y);
+  } };
+  window.scrollTo(0, 0);
+}
+function stopReading() {
+  if (reading?.viaTap) history.back(); else reading?.close();
+}
 function navigate(path) {
   // A second click on a page that is still loading would only start it over.
   if (path === location.pathname + location.search && path === current.path && !current.done) return;
@@ -331,7 +356,13 @@ function emptyState(title, text, iconName) {
 // columns: [heading, cell(row), optional class]
 function tableRow(columns, r, onClick) {
   return h("tr", onClick ? { class: "click", onclick: () => onClick(r) } : {},
-    columns.map(c => h("td", { class: c[2] || null, "data-column":typeof c[0]==="string"?c[0]:null }, c[1](r))));
+    columns.map(c => {
+      const td = h("td", { class: c[2] || null, "data-column":typeof c[0]==="string"?c[0]:null }, c[1](r));
+      // Phones show a row as a card and leave out what has no value.
+      const text = td.textContent.trim();
+      if (text === "—" || (!text && !td.firstElementChild)) td.classList.add("blank");
+      return td;
+    }));
 }
 function table(columns, rows, onClick, empty) {
   if (!rows.length) return empty || emptyState("Nothing to show", null);
@@ -376,6 +407,14 @@ function card(opts, ...body) {
     body.some(Boolean) ? h("div", { class: "card-body" + (o.flush ? " flush" : "") }, ...body) : null,
     o.foot ? h("div", { class: "card-foot" }, o.foot) : null);
 }
+// Phones keep the search box and hide the other filters behind this button.
+function filtersButton(active) {
+  const b = h("button", { type: "button", class: "btn filters-toggle", "aria-expanded": "false", onclick: () =>
+    b.setAttribute("aria-expanded", String(b.closest("form").classList.toggle("filters-open"))) },
+    icon("filter"), "Filters" + (active ? ` (${active})` : ""));
+  return b;
+}
+const activeFilters = keys => { const p = pageParams(); return keys.filter(k => p.get(k)).length; };
 function pageHead(title, sub, ...actions) {
   return h("div", { class: "page-head" },
     h("div", {}, h("h1", {}, title), sub ? h("p", {}, sub) : null),
@@ -671,7 +710,7 @@ async function overview() {
     const x = states[key], rows = received(key), n = rows.reduce((t, r) => t + r.records, 0);
     return h("a", { class: "card ov-source", href: commLink(key) },
       h("div", { class: "ov-top" }, commTag(key), x.state ? badge(x.state, x.tone, true) : null),
-      d.source_activity ? [h("div", {}, h("div", { class: "stat-value" }, num(n)), h("div", { class: "stat-sub" }, "received in the last 24 hours")), hourBars(key, rows)]
+      d.source_activity ? [h("div", { class: "ov-count" }, h("div", { class: "stat-value" }, num(n)), h("div", { class: "stat-sub" }, "received in the last 24 hours")), hourBars(key, rows)]
         : h("div", { class: "stat-sub" }, "Browse the communications you can read"));
   });
   const tiles = [["Action items", "check", "actions", "actionable"], ["Project risks", "alert", "risks", "risks"], ["Files", "folder", "files", "files"]]
@@ -684,7 +723,7 @@ async function overview() {
   const link = a => admin || a.href === "/pipeline" ? h("a", { href: a.href }, a.text) : h("span", {}, a.text);
   show(
     pageHead("Overview", "Email, Teams, Dialpad and Fireflies at a glance.",
-      h("button", { class: "btn", onclick: route }, icon("refresh"), "Refresh")),
+      h("button", { class: "btn refresh", "aria-label": "Refresh", onclick: route }, icon("refresh"), h("span", {}, "Refresh"))),
     alerts.length ? h("section", { class: "ov-alerts", "aria-label": "Needs attention" }, h("strong", {}, "Needs attention"),
       h("ul", {}, alerts.map(a => h("li", {}, h("span", { class: "dot " + a.tone }), link(a))))) : null,
     h("div", { class: "ov-sources" }, cards),
@@ -737,7 +776,7 @@ async function pipelinePage() {
   show(
     pageHead("Email processing", "Capture, screening, classification and attachments for email.",
       isAdmin() ? h("button", { class: "btn", onclick: requeue }, icon("requeue"), "Requeue failed") : null,
-      h("button", { class: "btn", onclick: route }, icon("refresh"), "Refresh")),
+      h("button", { class: "btn refresh", "aria-label": "Refresh", onclick: route }, icon("refresh"), h("span", {}, "Refresh"))),
     // Stored counts (migration 0038): say which numbers they are and how old.
     d.counts_as_of ? h("p", { class: "muted small", style: "margin:-14px 0 16px" },
       `Published messages, the failed count and the charts below are as of ${short(d.counts_as_of)}. They update after each capture or processing run; everything else on this page is live.`) : null,
@@ -997,7 +1036,7 @@ async function mailboxesPage() {
     }
     await post("/api/mode", body, "PUT"); toast(`Mode is now ${modeSel.value}`); route();
   });
-  const pattern = h("input", { placeholder: "name@example.com or @example.com", style: "width:300px" });
+  const pattern = h("input", { placeholder: "name@example.com or @example.com", class: "pattern" });
   const preason = h("input", { placeholder: "reason_code", value: "privacy" });
   show(
     pageHead("Mailboxes & scope", "Which mailboxes are captured. Exclusions always win over approvals.",
@@ -1083,8 +1122,8 @@ async function messagesPage() {
   }
   show(pageHead("Email archive", "Published mail you are authorized to read. Summaries and labels are AI proposals."),
     card({},
-      h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); go(); } },
-        searchBox(f.q), f.mailbox, f.sender, f.property, f.entity, f.label, f.since_days,
+      h("form", { class: "toolbar filterable", onsubmit: e => { e.preventDefault(); go(); } },
+        searchBox(f.q), filtersButton(activeFilters(["mailbox", "sender", "property", "entity", "label", "since_days"])), f.mailbox, f.sender, f.property, f.entity, f.label, f.since_days,
         h("button", { class: "btn primary", type: "submit" }, "Search"))),
     h("div", { class: "inbox" }, results, detail),
     note("Restricted, held and bulk mail never appears here; see Not Published for counts."));
@@ -1223,6 +1262,7 @@ async function filesPage() {
 
 // `opts.openFile`: a file_id whose preview opens at once (the Files page).
 async function showMessage(id, holder, opts = {}) {
+  startReading(holder.closest(".inbox"));
   holder.replaceChildren(h("div", { class: "placeholder" }, h("div", {}, h("div", { class: "spinner" }), "Loading…")));
   try {
     const m = await api(`/api/messages/${encodeURIComponent(id)}`);
@@ -1811,7 +1851,7 @@ function commInfo(r) {
   const heading = r.subject || (r.title && !["Teams message","Dialpad message","Dialpad call"].includes(r.title) ? r.title : context);
   const excerpt = d.file_only || r.chunk_kind==="attachment_text" ? "" :
     r.excerpt || r.excerpts?.find(x=>x.source!=="attachment")?.text || r.summary_ai || r.risk_ai || r.properties_ai?.join(", ") || "";
-  const preview=["teams","dialpad"].includes(r.provider) && r.kind!=="call"?messagePreview(excerpt):excerpt;
+  const preview=["teams","dialpad"].includes(r.provider) && r.kind!=="call"?messagePreview(excerpt):r.provider==="email"?excerpt:plainMd(excerpt);
   return {d,people,type,author,audience,room,heading,context,excerpt:preview,time:r.occurred_at || r.received_at};
 }
 function commTag(key) {
@@ -1836,11 +1876,11 @@ async function readCall(r, holder) {
   const recap = h("section",{class:"ci-recap"});
   function showSummary(text,native) {
     recap.replaceChildren(h("h3",{},native ? "Dialpad AI recap" : "AI summary · Communication Intelligence"),
-      h("p",{},text),h("small",{},"AI-generated. Check decisions and commitments against the transcript."));
+      markdown(text),h("small",{},"AI-generated. Check decisions and commitments against the transcript."));
   }
   if (call.summary || call.generated_summary) {
     showSummary(call.summary || call.generated_summary,!!call.summary);
-    if (call.summary && call.generated_summary) recap.append(h("h3",{},"Communication Intelligence summary"),h("p",{},call.generated_summary));
+    if (call.summary && call.generated_summary) recap.append(h("h3",{},"Communication Intelligence summary"),markdown(call.generated_summary));
   } else {
     const make = h("button",{type:"button",class:"btn sm"},"Summarize call");
     make.onclick=guard(async()=>{
@@ -2002,12 +2042,8 @@ async function readMeeting(r,holder) {
   const bar=h("div",{class:"ci-thread-bar"},tabs);
   wait.replaceWith(bar,panel);
   const transcript=meetingTranscript(data);
-  const notes=data.notes.map(n=>{
-    const parts=n.text.split("\n");
-    const label=n.generated?"AI summary":(["Overview","Summary","Action items","Keywords"].includes(parts[0])?parts.shift():"Meeting notes");
-    return h("section",{class:"ci-note-section"},h("h3",{},label==="Action items"?"Action items from Fireflies":label),
-      h("p",{},parts.join("\n")));
-  });
+  const notes=noteSections(data.notes).map(({label,text})=>h("section",{class:"ci-note-section"},
+    h("h3",{},label==="Action items"?"Action items from Fireflies":label),markdown(text,label==="Action items")));
   function activate(view,initial=false) {
     for (const tab of tabs.children) {
       const on=tab.dataset.key===view;
@@ -2048,6 +2084,73 @@ function tabKeys(tabs) {
 
 // A vCard is untrusted message content. Use only display fields. Never fetch a PHOTO,
 // follow a URL, interpret HTML or use a shared contact as the sender's identity.
+// AI notes arrive as Markdown. Build elements from it, never HTML: the text is untrusted.
+function mdInline(text) {
+  const out = [], mark = /\*\*(?=\S)(.+?)\*\*|__(?=\S)(.+?)__|`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(?<![\w*])\*(?=[^\s*])([^*]+?)\*(?![\w*])|(?<!\w)_(?=\S)([^_]+?)_(?!\w)/;
+  for (let rest = text; rest;) {
+    const m = mark.exec(rest);
+    if (!m) { out.push(rest); break; }
+    if (m.index) out.push(rest.slice(0, m.index));
+    if (m[1] || m[2]) out.push(h("strong", {}, ...mdInline(m[1] || m[2])));
+    else if (m[3]) out.push(h("code", {}, m[3]));
+    else if (m[4]) out.push(h("a", { href: m[5], target: "_blank", rel: "noopener noreferrer", title: m[5] }, m[4]));
+    else out.push(h("em", {}, ...mdInline(m[6] || m[7])));
+    rest = rest.slice(m.index + m[0].length);
+  }
+  return out;
+}
+const MD_HEAD = /^\s{0,3}#{1,6}\s+(.+?)\s*#*$/, MD_BOLD_LINE = /^\s*\*\*([^*]+)\*\*:?\s*$/, MD_ITEM = /^(\s*)(?:[-*+•]|(\d{1,3})[.)])\s+(.*)$/;
+// asList: plain lines under a heading are separate items, as in Fireflies action items.
+function markdown(text, asList = false) {
+  const root = h("div", { class: "md" });
+  let lists = [], para = null;
+  const close = () => { lists = []; para = null; };
+  const item = (depth, number, body) => {
+    para = null;
+    while (lists.length && lists.at(-1).depth > depth) lists.pop();
+    let top = lists.at(-1);
+    if (!top || top.depth < depth || top.ordered !== Boolean(number)) {
+      if (top && top.depth === depth) lists.pop();
+      const list = h(number ? "ol" : "ul", number && number !== "1" ? { start: number } : {});
+      (lists.at(-1)?.last || root).append(list);
+      lists.push(top = { depth, ordered: Boolean(number), list, last: null });
+    }
+    top.last = h("li", {}, ...mdInline(body)); top.list.append(top.last);
+  };
+  for (const line of text.replace(/\r/g, "").split("\n")) {
+    if (!line.trim()) { para = null; if (asList) lists = []; continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { close(); root.append(h("hr", {})); continue; }
+    const head = MD_HEAD.exec(line) || MD_BOLD_LINE.exec(line);
+    if (head) { close(); root.append(h("h4", {}, ...mdInline(head[1].replace(/^\*\*(.+)\*\*$/, "$1")))); continue; }
+    const m = MD_ITEM.exec(line);
+    if (m) { item(m[1].replace(/\t/g, "    ").length, m[2], m[3]); continue; }
+    if (asList) { item(0, "", line.trim()); continue; }
+    if (lists.length && /^\s{2,}/.test(line)) { lists.at(-1).last.append(" ", ...mdInline(line.trim())); continue; }
+    lists = [];
+    if (para) para.append(h("br", {}), ...mdInline(line.trim()));
+    else root.append(para = h("p", {}, ...mdInline(line.trim())));
+  }
+  return root;
+}
+// The same text for one-line previews, without the marks.
+const plainMd = text => String(text || "").replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/^(\s*)[-*+]\s+/gm, "$1• ")
+  .replace(/\*\*(.+?)\*\*/g, "$1").replace(/\*\*/g, "").replace(/\[([^\]]+)\]\(https?:[^\s)]+\)/g, "$1").replace(/`([^`]+)`/g, "$1");
+// Long notes are stored in overlapping passages. Join them back into the provider's sections.
+const NOTE_LABELS = ["Overview", "Summary", "Action items", "Keywords"];
+function noteSections(notes) {
+  const out = [];
+  for (const n of notes) {
+    const cut = n.text.indexOf("\n"), first = cut < 0 ? n.text : n.text.slice(0, cut), known = NOTE_LABELS.includes(first.trim());
+    const last = out.at(-1);
+    if (n.generated) out.push({ label: "AI summary", text: n.text });
+    else if (known) out.push({ label: first.trim(), text: cut < 0 ? "" : n.text.slice(cut + 1) });
+    else if (last && last.label !== "AI summary") {
+      const end = n.text.indexOf("\n\n"), lead = end < 0 ? "" : n.text.slice(0, end);
+      last.text = lead && last.text.endsWith(lead) ? last.text + n.text.slice(end) : last.text + "\n\n" + n.text;
+    } else out.push({ label: "Meeting notes", text: n.text });
+  }
+  return out;
+}
 function sharedContact(body) {
   const names={}, entries=[], labels=new Map();
   const clean=value=>value.replace(/\\([nN,;\\])/g,(_,c)=>/[nN]/.test(c)?" ":c)
@@ -2397,6 +2500,8 @@ async function threadContext(r, holder) {
   await load("around");
 }
 
+// A shared line's own records already carry its name, so only a person's say "via".
+const via = (d, line) => d.department ? (d.department === line ? "" : "via ") + d.department : "";
 function commLine(r) {
   const info = commInfo(r);
   const dial=[info.author,info.audience].filter(Boolean).join(" → ");
@@ -2409,6 +2514,7 @@ function commLine(r) {
     h("strong",{class:"ci-row-title"},title),
     h("span",{class:"ci-row-sub"},r.provider === "email" ? info.author + (info.audience ? " → " + info.audience : "")
       : r.provider === "fireflies" ? [info.author,info.d.duration_ms?meetingTime(info.d.duration_ms):""].filter(Boolean).join(" · ") : line ? dial : r.provider==="dialpad" && dial.includes(info.room) ? info.type : info.context),
+    via(info.d,info.room) ? h("span",{class:"ci-via"},icon("building"),via(info.d,info.room)) : null,
     ["provider_summary","ai_summary","dialpad_recap"].includes(r.chunk_kind || r.excerpts?.[0]?.chunk_kind) ?
       h("span",{class:"ci-summary-hit"},"AI summary match") : null,
     info.excerpt ? h("span",{class:"ci-row-preview"},info.excerpt.slice(0,380)) : null,
@@ -2440,6 +2546,7 @@ function commHeader(r) {
       d.sender?.address && d.sender?.name ? commMeta(meeting ? "Host" : "From",d.sender.address) : null,
       channel ? commMeta("Channel",room || "Channel name unavailable") :
         room ? commMeta(r.provider === "teams" ? "Chat" : "Line",room) : null,
+      d.department ? commMeta("Department",d.department) : null,
       !channel ? commMeta(to,
         people.length ? people.slice(0,4).map(commAddress) : "Unavailable",
         people.length > 4 ? h("details",{},h("summary",{},"Show " + (people.length-4) + " more"),people.slice(4).map(commAddress)) : null,
@@ -2460,7 +2567,7 @@ function commHeader(r) {
       head.querySelector(".ci-meta"),head.querySelector(".ci-actions")));
   }
   if(chat){
-    const context=channel?room:[room,audience?"To "+audience:""].filter(Boolean).join(" · ");
+    const context=channel?room:[room,d.department!==room?via(d,room):"",audience?"To "+audience:""].filter(Boolean).join(" · ");
     const byline=head.querySelector(".ci-byline"),meta=head.querySelector(".ci-meta");
     const actions=head.querySelector(".ci-actions");
     const disclosure=h("details",{class:"ci-thread-details"},h("summary",{},"Details"),meta,actions);
@@ -2500,7 +2607,7 @@ async function commRead(r, holder) {
     void commFiles(r,attachments);
   }
   if (r.provider==="fireflies" && !r.sourceRisk && r.communication_id) return readMeeting(r,holder);
-  if (r.chunk_kind==="ai_summary") holder.append(h("section",{class:"ci-recap"},h("h3",{},"AI summary match"),h("p",{},r.excerpt)));
+  if (r.chunk_kind==="ai_summary") holder.append(h("section",{class:"ci-recap"},h("h3",{},"AI summary match"),markdown(r.excerpt)));
   if (r.communication_id && !r.sourceRisk) {
     if (r.provider==="dialpad" && r.kind==="call") return readCall(r,holder);
     if (["dialpad","teams"].includes(r.provider)) return readThread(r,holder);
@@ -2544,6 +2651,7 @@ async function conversationsPage() {
   const q = p.get("q") || "", room = source === "teams" && p.get("room");
   const kind = source==="dialpad" && ["call","chat_message"].includes(p.get("kind")) ? p.get("kind") : "";
   const files = ["teams","dialpad"].includes(source) && p.get("files") === "1";
+  const department = source==="dialpad" ? p.get("department") || "" : "";
   const focus = p.get("open"), id = p.get("id");
   if(id && source==="email"){
     const reader=h("div",{class:"card reader"});
@@ -2557,18 +2665,26 @@ async function conversationsPage() {
     ev.preventDefault();
     const term = input.value.trim();
     const byID = source!=="email" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(term);
-    navigate(link(source,{q:byID?"":term,id:byID?term.toLowerCase():"",room,kind,files:files?"1":""}));
+    navigate(link(source,{q:byID?"":term,id:byID?term.toLowerCase():"",room,kind,department,files:files?"1":""}));
   };
   const toolbar = h("form",{class:"ci-search",onsubmit:go},
     h("label",{},icon("search"),input),
     h("button",{type:"submit",class:"btn primary"},"Search"),
-    (source==="teams" || (source==="dialpad" && kind!=="call")) ? h("a",{class:"btn"+(files?" is-filtered":""),href:link(source,{q,room,kind,files:files?"":"1"}),
+    (source==="teams" || (source==="dialpad" && kind!=="call")) ? h("a",{class:"btn"+(files?" is-filtered":""),href:link(source,{q,room,kind,department,files:files?"":"1"}),
       "aria-pressed":String(files)}, icon("file"),"With attachments") : null,
     source==="email" && isConsole() ? h("a",{class:"btn",href:searchUrl(q)}, "Advanced email search") : null);
   if(source==="dialpad") toolbar.append(h("nav",{class:"ci-kind","aria-label":"Dialpad type"},
     [["","All"],["call","Calls","phone"],["chat_message","Texts","bubble"]].map(([value,title,glyph])=>
-      h("a",{href:link("dialpad",{q,kind:value}),"aria-current":kind===value?"page":null},glyph?icon(glyph):null,title))));
-  const feed = commFeed(source,q,{...(kind?{kind}:{}),...(room?{room}:{}),...(id?{id}:{}),...(files?{files:"1"}:{})});
+      h("a",{href:link("dialpad",{q,kind:value,department}),"aria-current":kind===value?"page":null},glyph?icon(glyph):null,title))));
+  if(source==="dialpad"){
+    const lines=h("select",{class:"ci-department","aria-label":"Department",onchange:()=>navigate(link("dialpad",{q,kind,files:files?"1":"",department:lines.value}))},
+      h("option",{value:""},"All departments"),department?h("option",{value:department,selected:true},department):null);
+    toolbar.append(lines);
+    api("/api/conversations?view=departments").then(({departments})=>{
+      for(const d of departments) if(d.name!==department) lines.append(h("option",{value:d.name},d.name+" ("+num(d.records)+")"));
+    }).catch(()=>{});
+  }
+  const feed = commFeed(source,q,{...(kind?{kind}:{}),...(room?{room}:{}),...(department?{department}:{}),...(id?{id}:{}),...(files?{files:"1"}:{})});
   const rows = h("div",{class:"ci-rows"}), total = h("span",{"aria-live":"polite"},"Loading…");
   const viewer = h("div",{class:"ci-viewer"}), back = h("button",{class:"btn sm ci-back",type:"button"},"Back to results");
   const next = h("button",{type:"button",class:"btn ci-next",hidden:true},"Load more");
@@ -2580,7 +2696,7 @@ async function conversationsPage() {
       h("a",{class:"btn",href:"/risks"},"All risks")) :
     searching ? pageHead("Search","Find messages, call transcripts, meeting notes and summaries by keyword or meaning.") :
     pageHead("Communications",zone || "Local time",
-      h("button",{class:"btn",type:"button",onclick:route},icon("refresh"),"Refresh"));
+      h("button",{class:"btn refresh",type:"button","aria-label":"Refresh",onclick:route},icon("refresh"),h("span",{},"Refresh")));
   if (searching && !q && !id && !room) {
     show(heading,sourceBar,toolbar,card({},emptyState("Search "+(source==="all"?"all sources":sourceTitle(source)),
       "Try a project name, a filename or a question like “Who asked for extra work before approval?”","search")));
@@ -2593,11 +2709,13 @@ async function conversationsPage() {
     files ? h("p",{class:"muted small"},"Includes attached filenames. Pasted links and file contents are excluded.") : null,
     layout);
   let selected = null, shown = 0;
-  back.onclick=()=>{ layout.classList.remove("is-reading"); selected?.focus(); };
-  function select(r,button,explicit) {
+  // Beside the list the first item opens by itself. On a phone nothing opens until it is tapped.
+  const narrow = matchMedia("(max-width: 1050px)").matches;
+  back.onclick=()=>{ if (reading) stopReading(); else layout.classList.remove("is-reading"); selected?.focus({preventScroll:true}); };
+  function select(r,button,explicit,tapped) {
     selected?.removeAttribute("aria-current"); selected=button;
     selected.setAttribute("aria-current","true");
-    if (explicit) layout.classList.add("is-reading");
+    if (explicit) { startReading(layout,!!tapped); layout.classList.add("is-reading"); }
     const area = h("article",{});
     viewer.replaceChildren(area); pane.scrollTop = 0;
     if (explicit && matchMedia("(max-width: 1050px)").matches) {
@@ -2609,11 +2727,11 @@ async function conversationsPage() {
     next.disabled = true;
     const page = await feed();
     for (const r of page.results) {
-      const button = h("button",{type:"button",class:"ci-row",onclick:()=>select(r,button,true)},commLine(r));
+      const button = h("button",{type:"button",class:"ci-row",onclick:()=>select(r,button,true,true)},commLine(r));
       rows.append(button); shown++;
-      if (focus === r.communication_id || (!selected && !focus)) select(r,button,!!id || !!focus);
+      if (focus === r.communication_id || (!selected && !focus && (id || !narrow))) select(r,button,!!id || !!focus);
     }
-    if (!selected && rows.firstChild) rows.firstChild.click();
+    if (!selected && focus && rows.firstChild) rows.firstChild.click();
     if (!shown) {
       const why = page.riskCount ? num(page.riskCount)+" recent risks. Your access is limited to counts." :
         q ? "Try other words or select a different source." : "No results are available with your current access.";
@@ -2874,9 +2992,9 @@ async function activityPage() {
     ? `What was asked (search words and filters) is recorded from the day this page was added and deleted after ${d.request_days} days. Who, when and what came back are kept.`
     : "What was asked is not being recorded (AUDIT_REQUEST_DAYS is 0). Who, when and what came back are kept.";
   show(head,
-    card({}, h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); go(); } },
-      searchBox(f.q), f.person, f.provider, f.source, f.action, h("div",{class:"ci-dates"},f.from,f.to),
-      h("button", { class: "btn primary", type: "submit" }, "Filter"))),
+    card({}, h("form", { class: "toolbar filterable", onsubmit: e => { e.preventDefault(); go(); } },
+      searchBox(f.q), filtersButton(activeFilters(["person", "provider", "source", "action", "from", "to"])), f.person, f.provider, f.source, f.action, h("div",{class:"ci-dates"},f.from,f.to),
+      h("button", { class: "btn primary", type: "submit" }, "Search"))),
     h("details",{class:"ci-activity-summary"},h("summary",{},"Last 90 days by person"),card({ flush: true }, table([
       ["Person", x => h("a", { href: `/activity?person=${encodeURIComponent(x.actor_id)}` }, personText(x))],
       ["Requests", x => num(x.calls)], ["Searches", x => num(x.searches)], ["Records opened", x => num(x.opened)],
@@ -4041,7 +4159,7 @@ async function costsPage(refresh) {
   });
   show(
     pageHead("Costs", "What Azure billed, and what the AI calls used.",
-      h("button", { class: "btn", onclick: guard(() => costsPage(true)) }, icon("refresh"), "Refresh")),
+      h("button", { class: "btn refresh", "aria-label": "Refresh", onclick: guard(() => costsPage(true)) }, icon("refresh"), h("span", {}, "Refresh"))),
     h("div", { class: "grid" },
       stat("Billed this month", "dollar", billed.available ? usd(sum(monthRows)) : "—",
         billed.available ? `Azure, resource group ${d.resource_group}` : "Not connected"),
@@ -4577,6 +4695,7 @@ function chooseKind(e) {
 }
 
 async function showEntry(id, holder) {
+  startReading(holder.closest(".inbox"));
   holder.replaceChildren(h("div", { class: "placeholder" }, h("div", {}, h("div", { class: "spinner" }), "Loading…")));
   try {
     const d = await api(`/api/knowledge/${encodeURIComponent(id)}`);
@@ -5145,8 +5264,8 @@ async function searchPage() {
   show(pageHead("Advanced email search", "Filter email and document text by mailbox, project, label or date.",
       h("a",{class:"btn",href:intelligenceSearch("all",{q:query})},icon("search"),"Search all sources")),
     card({},
-      h("form", { class: "search-form", onsubmit: e => { e.preventDefault(); go(); } },
-        h("div", { class: "toolbar" }, searchBox(f.q), h("button", { class: "btn primary", type: "submit" }, "Search")),
+      h("form", { class: "search-form filterable", onsubmit: e => { e.preventDefault(); go(); } },
+        h("div", { class: "toolbar" }, searchBox(f.q), filtersButton(filtered.length), h("button", { class: "btn primary", type: "submit" }, "Search")),
         h("div", { class: "toolbar filters" }, h("span", { class: "muted small" }, "Filters"),
           f.in, f.mailbox, f.sender, f.property, f.entity, f.label, f.range, dates,
           filtered.length ? h("a", { class: "btn sm ghost", href: searchUrl(query) }, icon("x"), "Clear filters") : null))),
@@ -5205,7 +5324,7 @@ async function sharedPage(section) {
   const range=h("select",{"aria-label":"Date range",onchange:()=>navigate(link({period:range.value}))},
     [7,30,90,365].map(d=>h("option",{value:d,selected:days===d},"Last "+d+" days")));
   const input=h("input",{type:"search","aria-label":"Search "+title,value:q,placeholder:"Search "+title.toLowerCase()});
-  const box=h("section",{class:"ci-collection","aria-live":"polite"},h("div",{class:"empty"},"Loading…"));
+  const box=h("section",{class:"ci-collection ci-cards"+(section==="reports"?" ci-report-cards":""),"aria-live":"polite"},h("div",{class:"empty"},"Loading…"));
   const download=h("button",{class:"btn",type:"button",disabled:true},icon("download"),"Export CSV");
   const legacy=source==="email" && isConsole()?h("a",{class:"btn",href:"/"+section+"?mode=email"},
     icon("mail"),({actionable:"Email actions by person",knowledge:"Email knowledge map",files:"Email file browser",risks:"Email risk dashboard",reports:"Email report builder",review:"Email review tools"})[section]):null;
@@ -5214,7 +5333,7 @@ async function sharedPage(section) {
       section==="reports"?null:[h("label",{},icon("search"),input),h("button",{type:"submit",class:"btn primary"},"Search")],
       range,section==="reports"?download:null),
     section==="risks"?h("p",{class:"muted small"},"Only records you can open are listed. ",h("a",{href:commLink("risks")},"View limited risk access")):null,
-    section==="reports"?note("Counts include authorized records. Matching copies of a meeting with the same decisions count once. The 30-day backfill is search-only. A zero means no matching published records for your access and date range."):null,
+    section==="reports"?note("Counts include authorized records. Matching copies of a meeting with the same decisions count once. Imported history is search-only. A zero means no matching published records for your access and date range."):null,
     box);
   const fetchRows=offset=>api("/api/conversations?"+new URLSearchParams({view:"shared",section,source,days,q,offset,limit:25}));
   const first=await fetchRows(0);
@@ -5308,16 +5427,17 @@ const menuButton = document.getElementById("nav-toggle");
 function setMainMenu(open) {
   menuButton.setAttribute("aria-expanded",String(open));
   menuButton.textContent = open ? "Close" : "Menu";
+  document.getElementById("tab-more")?.setAttribute("aria-expanded",String(open));
 }
 menuButton.addEventListener("click",()=>setMainMenu(menuButton.getAttribute("aria-expanded")!=="true"));
 document.addEventListener("keydown",e=>{
   if (e.key==="Escape" && menuButton.getAttribute("aria-expanded")==="true") {
     setMainMenu(false);
-    menuButton.focus();
+    (document.getElementById("tab-more")||menuButton).focus();
   }
 });
 for (const event of ["click","focusin"]) document.addEventListener(event,e=>{
-  if (menuButton.getAttribute("aria-expanded")==="true" && !e.target.closest(".side")) setMainMenu(false);
+  if (menuButton.getAttribute("aria-expanded")==="true" && !e.target.closest(".side,.tabbar")) setMainMenu(false);
 });
 function drawNav() {
   NAV = visibleNav();
@@ -5332,10 +5452,32 @@ function drawNav() {
     items.push(h("a", { href: "/" + n[0] }, icon(n[2]), n[1]));
   }
   nav.replaceChildren(...items);
+  drawTabbar();
+}
+// The phone's bottom bar: the first four main pages this person has, then the whole menu.
+const TABS = [["overview","Overview","overview"],["conversations","Messages","inbox"],["search","Search","search"],
+  ["actionable","Actions","check"],["risks","Risks","alert"]];
+function drawTabbar() {
+  const allowed = new Set(NAV.filter(Boolean).map(n => n[0]));
+  const more = h("button", { type: "button", id: "tab-more", "aria-expanded": "false", "aria-controls": "tabs who",
+    onclick: () => setMainMenu(menuButton.getAttribute("aria-expanded") !== "true") }, icon("menu"), h("span", {}, "More"));
+  const bar = document.getElementById("tabbar");
+  bar.hidden = isReader();
+  bar.replaceChildren(...TABS.filter(t => allowed.has(t[0])).slice(0, 4)
+    .map(([key, label, glyph]) => h("a", { href: "/" + key }, icon(glyph), h("span", {}, label))), more);
+}
+function markTab(name) {
+  const tabs = [...document.querySelectorAll("#tabbar a")];
+  const on = tabs.find(a => a.getAttribute("href") === "/" + name) || document.getElementById("tab-more");
+  for (const t of document.querySelectorAll("#tabbar > *")) {
+    t.classList.toggle("on", t === on);
+    if (t === on && t.tagName === "A") t.setAttribute("aria-current", "page"); else t.removeAttribute("aria-current");
+  }
 }
 
 async function route() {
   setMainMenu(false);
+  if (reading) { reading = null; document.body.classList.remove("reading"); }
   current.ctl.abort();
   const mine = current = { path: location.pathname + location.search, ctl: new AbortController(), shown: false, done: false };
   const requestedPage=location.pathname.split("/")[1]||"conversations";
@@ -5352,6 +5494,7 @@ async function route() {
       if (matchMedia("(min-width: 901px)").matches) a.scrollIntoView({block:"nearest"});
     } else a.removeAttribute("aria-current");
   });
+  markTab(name);
   // A page still waiting after a moment shows that it is loading instead of leaving the last page up.
   const entry = NAV_ALL.find(n => n && n[0] === navName);
   const slow = setTimeout(() => {
@@ -5401,6 +5544,8 @@ async function render() {
   const nav = document.getElementById("tabs");
   const who = document.getElementById("who");
   document.getElementById("brand-mark").replaceChildren(icon("graph"));
+  const readBack = document.getElementById("read-back");
+  readBack.replaceChildren(icon("back"), "Back"); readBack.onclick = stopReading;
   if (!token() && canSignInSilently() && !signInNote) {
     main().replaceChildren(h("p", { class: "muted", style: "padding:24px" }, "Signing in…"));
     await signIn(true);
@@ -5409,6 +5554,7 @@ async function render() {
   if (!token()) {
     shell.classList.add("signed-out");
     nav.hidden = true; who.replaceChildren();
+    document.getElementById("tabbar").hidden = true;
     document.getElementById("topbar").hidden = true;
     main().replaceChildren(h("div", { class: "signin" }, h("div", { class: "signin-card" },
       h("div", { class: "brand-mark" }, icon("graph")),
@@ -5457,7 +5603,7 @@ async function render() {
 }
 
 // Pages are real paths (/reports, /messages?q=…); the server returns this page for each.
-window.addEventListener("popstate", () => { if (token()) route(); });
+window.addEventListener("popstate", () => { if (reading) reading.close(); else if (token()) route(); });
 document.addEventListener("click", e => {
   const a = e.target.closest && e.target.closest("a[href]");
   if (!a || a.target || a.hasAttribute("download") || e.defaultPrevented || e.button !== 0

@@ -388,7 +388,9 @@ def build_server(
     @tool(
         description="Search authorized Teams and Dialpad messages, calls, Fireflies transcripts "
         "and Fireflies notes. provider_summary means provider notes, not a verbatim quote. "
-        "Use communication_id for ordered evidence and stored file IDs for get_file."
+        "Use communication_id for ordered evidence and stored file IDs for get_file. "
+        "department limits results to Dialpad calls and texts through that shared line, by its "
+        "exact name (details.department)."
     )
     def search_communications(
         query: str = "",
@@ -396,10 +398,19 @@ def build_server(
         communication_id: str | None = None,
         limit: int = 8,
         offset: int = 0,
+        department: str | None = None,
     ) -> dict[str, Any]:
         with connector() as conn:
             result = conversations.find(
-                conn, actor(), embedder, query, source, limit, communication_id, offset
+                conn,
+                actor(),
+                embedder,
+                query,
+                source,
+                limit,
+                communication_id,
+                offset,
+                department=department,
             )
             if communication_id and result.get("results"):
                 result.update(conversations.file_list(conn, actor(), communication_id))

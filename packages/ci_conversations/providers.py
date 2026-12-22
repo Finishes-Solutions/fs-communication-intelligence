@@ -340,6 +340,14 @@ def mms_name(url: str, index: int) -> str:
     return f"Dialpad MMS {index + 1}" + (ext[0] if ext else ".bin")
 
 
+def department(m: Row) -> str:
+    """The shared line a call or text used. A person who answers it is the target."""
+    for party in (m.get("entry_point_target"), m.get("target")):
+        if party and party.get("type") in {"department", "office", "callcenter"}:
+            return _label(party.get("name"))
+    return ""
+
+
 def dialpad_item(m: Row, lines: list[Row] | None = None, *, history: bool = False) -> Item:
     sms = lines is None
     when = instant(m["created_date" if sms else "date_started"])
@@ -431,6 +439,7 @@ def dialpad_item(m: Row, lines: list[Row] | None = None, *, history: bool = Fals
             ],
             "room": _label(target.get("name") or target.get("email")),
             "direction": _label(m.get("direction")),
+            **({"department": shared} if (shared := department(m)) else {}),
         },
     )
 

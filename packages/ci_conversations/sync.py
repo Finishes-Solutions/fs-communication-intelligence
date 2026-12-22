@@ -15,7 +15,7 @@ import httpx
 
 from ci_cli import backends
 from ci_conversations import files, providers
-from ci_conversations.pipeline import Item, MeetingBackends, ingest, source
+from ci_conversations.pipeline import Item, MeetingBackends, history_start, ingest, source
 from ci_core.azure_auth import default_credential
 from ci_core.db import Connection, connect, required
 from ci_core.operator import audit
@@ -104,6 +104,128 @@ def activate(
         str(cid),
         {"enabled": enabled, "provider": provider, "dataset": cfg.dataset},
     )
+
+
+def request_backfill(
+    conn: Connection, provider: str, account: str, actor: str, days: int, now: datetime
+) -> datetime:
+    """Extend search-only history once. The ingestion timers then import the added period."""
+    if not 31 <= days <= 365:
+        raise ValueError("Choose 31 to 365 days")
+    src = source(conn, provider, account)
+    if src["backfill_requested_at"]:
+        raise ValueError("A backfill was already requested for this source")
+    since = now - timedelta(days=days)
+    if since >= src["activated_at"] - timedelta(days=30):
+        raise ValueError("The first import already covers this period")
+    conn.execute(
+        """UPDATE conversation_sources SET history_since=%s,backfill_requested_at=%s
+        WHERE connection_id=%s""",
+        (since, now, src["connection_id"]),
+    )
+    audit(
+        conn,
+        actor,
+        "company_backfill",
+        "source_connection",
+        str(src["connection_id"]),
+        {"provider": provider, "dataset": src["dataset"], "days": days},
+    )
+    return since
+
+
+def backfill_pending(conn: Connection, provider: str, account: str) -> bool:
+    """True until every part of the requested earlier period has been read once."""
+    try:
+        src = source(conn, provider, account)
+    except ValueError:
+        return False
+    if not src.get("backfill_requested_at"):  # also absent before migration 0056
+        return False
+    done = {
+        r["stream"]
+        for r in conn.execute(
+            "SELECT stream FROM conversation_watermarks WHERE connection_id=%s AND through_at>=%s",
+            (src["connection_id"], src["activated_at"] - timedelta(days=30)),
+        ).fetchall()
+    }
+    needed = {"backfill", "backfill-sms"} if provider == "dialpad" else {"backfill"}
+    return not needed <= done
+
+
+def _backfill(conn: Connection, s: Settings, provider: str, account: str) -> dict[str, int]:
+    """Import [history_since, activation - 30 days) for search only. Safe to restart."""
+    src = source(conn, provider, account)
+    if not backfill_pending(conn, provider, account):
+        return {}
+    cid, requested = src["connection_id"], src["backfill_requested_at"]
+    since, end = src["history_since"], src["activated_at"] - timedelta(days=30)
+    marks = {
+        r["stream"]: r["through_at"]
+        for r in conn.execute(
+            "SELECT stream,through_at FROM conversation_watermarks WHERE connection_id=%s", (cid,)
+        ).fetchall()
+    }
+    conn.commit()
+    if provider == "fireflies":
+        page = read(s, provider, since, end, conn, "backfill")
+        return batch(conn, meeting_backends(s), provider, account, page, "backfill", end)
+    backend = backends.processing_backends(s)
+    if provider == "teams":
+        # Graph filters on the last change, not the send time. Read up to the request
+        # so an old message with a recent edit or reaction is not missed.
+        found = (
+            item
+            for item in read(s, provider, since, requested, conn, "backfill")
+            if item.occurred < end
+        )
+        try:
+            return batch(conn, backend, provider, account, found, "backfill", requested)
+        except RuntimeError:
+            left = conn.execute(
+                """SELECT count(*) AS n,
+                  count(*) FILTER (WHERE failure_code NOT LIKE 'roster_%%') AS retry
+                FROM conversation_partitions WHERE connection_id=%s AND stream='backfill'
+                  AND NOT details_ready""",
+                (cid,),
+            ).fetchone()
+            if not left or not left["n"] or left["retry"]:
+                raise
+            # Graph refuses these chats' member lists, so their messages stay withheld.
+            # Everything else was read: a one-time import ends here with the gap recorded.
+            return batch(
+                conn,
+                backend,
+                provider,
+                account,
+                [],
+                "backfill",
+                requested,
+                notes={"roster_gaps": left["n"]},
+            )
+    counts: Counter[str] = Counter()
+    if marks.get("backfill-sms", since) < end:
+        from ci_conversations.sms import recent
+
+        if not s.dialpad_api_key:
+            raise ValueError("Missing Dialpad key")
+        with httpx.Client(timeout=90) as http:
+            texts = recent(
+                http,
+                s.dialpad_api_key.get_secret_value(),
+                since,
+                end,
+                days=min(365, (datetime.now(UTC) - since).days + 1),
+            )
+        counts.update(batch(conn, backend, provider, account, texts, "backfill-sms", end))
+    start = max(since, marks.get("backfill", since))
+    deadline = time.monotonic() + 15 * 60
+    while start < end and time.monotonic() < deadline:
+        until = min(end, start + timedelta(hours=6))
+        page = read(s, provider, start, until, conn, "backfill")
+        counts.update(batch(conn, backend, provider, account, page, "backfill", until))
+        start = until
+    return dict(counts)
 
 
 def account_for(s: Settings, provider: str) -> str:
@@ -197,11 +319,12 @@ def batch(
     items: Iterable[Item],
     stream: str,
     through: datetime,
+    notes: dict[str, int] | None = None,
 ) -> dict[str, int]:
     src = source(conn, provider, account)
-    counts: Counter[str] = Counter()
+    counts: Counter[str] = Counter(notes)
     for item in items:
-        if stream in {"history", "sms"}:
+        if stream in {"history", "sms", "backfill", "backfill-sms"}:
             item = replace(item, historical=True)
         if not item.lines and not item.notes:
             counts["missing_text"] += 1
@@ -286,6 +409,23 @@ def sync(
         src = source(conn, provider, account)
         cut = src["activated_at"]
         now = datetime.now(UTC)
+        if stream == "backfill":
+            return _backfill(conn, s, provider, account)
+        if stream == "departments":
+            from ci_conversations.names import label_departments
+
+            if provider != "dialpad" or not s.dialpad_api_key:
+                raise ValueError("Dialpad is required")
+            conn.commit()
+            with httpx.Client(timeout=90) as http:
+                return label_departments(
+                    conn,
+                    http,
+                    s.dialpad_api_key.get_secret_value(),
+                    src["connection_id"],
+                    history_start(src),
+                    now,
+                )
         if stream == "names":
             from ci_conversations.names import refresh
 
@@ -298,7 +438,7 @@ def sync(
                     http,
                     s.dialpad_api_key.get_secret_value(),
                     src["connection_id"],
-                    now - timedelta(days=31),
+                    min(now - timedelta(days=31), history_start(src)),
                     now,
                     shared=now.minute < 15,
                 )
@@ -491,22 +631,25 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
             "enable",
             "disable",
             "history",
+            "backfill",
             "live",
             "sms",
             "sms-reconcile",
+            "departments",
             "reconcile",
             "status",
         ],
     )
     parser.add_argument("--file", type=Path)
     parser.add_argument("--actor")
+    parser.add_argument("--days", type=int, help="backfill: days before now, search only, once")
     parser.add_argument("--confirm-production", action="store_true")
 
 
 def run(args: argparse.Namespace) -> None:
     s = load_settings()
     if args.provider == "all":
-        if args.operation not in {"enable", "disable"}:
+        if args.operation not in {"enable", "disable", "backfill"}:
             raise ValueError("Select a single source to run or check")
         with connect(role="ci_operator") as conn:
             if not args.actor or (
@@ -514,6 +657,13 @@ def run(args: argparse.Namespace) -> None:
             ):
                 raise ValueError("Supply an actor and confirm production when applicable")
             cut = datetime.now(UTC)
+            for provider in PROVIDERS if args.operation == "backfill" else ():
+                since = request_backfill(
+                    conn, provider, account_for(s, provider), args.actor, args.days or 0, cut
+                )
+                print(f"{provider}: requested from {since:%Y-%m-%d %H:%M} UTC")
+            if args.operation == "backfill":
+                return
             for provider in PROVIDERS:
                 activate(
                     conn,
@@ -539,6 +689,14 @@ def run(args: argparse.Namespace) -> None:
             return
         if active_config(conn).mode == "production" and not args.confirm_production:
             raise ValueError("Use --confirm-production for production")
+        if args.operation == "backfill":
+            if not args.actor:
+                raise ValueError("Specify --actor")
+            since = request_backfill(
+                conn, args.provider, account, args.actor, args.days or 0, datetime.now(UTC)
+            )
+            print(f"{args.provider}: requested from {since:%Y-%m-%d %H:%M} UTC")
+            return
         if args.operation in {"enable", "disable"}:
             if not args.actor:
                 raise ValueError("Specify --actor")

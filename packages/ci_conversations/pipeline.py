@@ -83,6 +83,13 @@ def source(conn: Connection, provider: str, account: str) -> dict[str, Any]:
     return row
 
 
+def history_start(src: dict[str, Any]) -> datetime:
+    """The oldest original time accepted: 30 days before activation, or an operator's backfill."""
+    since: datetime | None = src.get("history_since")
+    first: datetime = src["activated_at"] - timedelta(days=30)
+    return since or first
+
+
 def _prepare(
     conn: Connection,
     backends: Backends | MeetingBackends,
@@ -257,7 +264,7 @@ def ingest(
     """Caller commits on success. Do not advance any provider cursor on an exception."""
     src = source(conn, provider, account)
     dataset, cid, cut = src["dataset"], src["connection_id"], src["activated_at"]
-    if item.occurred < cut - timedelta(days=30) or (item.historical and item.occurred >= cut):
+    if item.occurred < history_start(src) or (item.historical and item.occurred >= cut):
         return "outside_window"
     if not item.native_id or not item.scope or item.modified.tzinfo is None:
         raise ValueError("Missing source identity or time")
