@@ -1209,7 +1209,7 @@ def test_backfill_extends_history_once_for_search_only(company: Any, monkeypatch
         raise RuntimeError("1 Teams partitions incomplete")
 
     monkeypatch.setattr(module, "read", pages)
-    monkeypatch.setattr(module.backends, "processing_backends", lambda s: BACK)
+    monkeypatch.setattr("ci_conversations.sync.backends.processing_backends", lambda s: BACK)
     settings: Any = SimpleNamespace()
     with company("ci_ingest") as c:
         code = "503"  # a temporary failure is retried
@@ -1259,7 +1259,7 @@ def test_dialpad_backfill_reads_texts_once_and_calls_to_the_old_boundary(
 
     monkeypatch.setattr(sms, "recent", recent)
     monkeypatch.setattr(module, "read", calls)
-    monkeypatch.setattr(module.backends, "processing_backends", lambda s: BACK)
+    monkeypatch.setattr("ci_conversations.sync.backends.processing_backends", lambda s: BACK)
     settings: Any = SimpleNamespace(
         dialpad_api_key=SimpleNamespace(get_secret_value=lambda: "fixture")
     )
