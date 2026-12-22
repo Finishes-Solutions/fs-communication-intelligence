@@ -1032,6 +1032,14 @@ tr.detail-row td { background: var(--bg-soft, rgba(127, 127, 127, .06)); padding
 .ci-selected-note { display:block; margin-top:8px; }
 .ci-post-head { font-size:14px; }
 .ci-post-author { display:flex; align-items:center; gap:9px; min-width:0; }
+.face { overflow:hidden; }
+.face img { width:100%; height:100%; object-fit:cover; display:block; }
+.avatar.small { width:28px; height:28px; font-size:11px; background:var(--subtle); color:var(--text-2); }
+.msg-top > .avatar.small { width:24px; height:24px; font-size:10px; align-self:center; }
+.msg-top > .avatar + .msg-from { flex:1; align-self:center; }
+.ci-row-person { display:flex; align-items:center; gap:9px; margin-top:7px; min-width:0; }
+.ci-row-person .ci-initials { width:26px; height:26px; font-size:10.5px; }
+.ci-row-person .ci-row-title { margin-top:0; min-width:0; }
 .ci-post-author .ci-initials { width:29px; height:29px; font-size:11px; }
 .ci-post-head strong { min-width:0; overflow-wrap:anywhere; }
 .ci-post-head time { font-variant-numeric:tabular-nums; margin-left:auto; }

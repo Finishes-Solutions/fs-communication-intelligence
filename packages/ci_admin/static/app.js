@@ -299,6 +299,34 @@ function initials(text) {
   const parts = name.split(" ").filter(Boolean);
   return ((parts[0] || "?")[0] + (parts.length > 1 ? parts[parts.length - 1][0] : "")).toUpperCase();
 }
+// Initials at once, then the person's Microsoft 365 photo when there is one. The
+// addresses drawn together are asked for in one request and remembered for the visit.
+const faces = new Map(), facesWanted = new Map();
+let facesTimer = 0;
+function drawFace(el, url) {
+  if (url) el.replaceChildren(h("img", { src: url, alt: "" }));
+}
+async function loadFaces() {
+  const batch = [...facesWanted].slice(0, 100);
+  batch.forEach(([a]) => facesWanted.delete(a));
+  facesTimer = facesWanted.size ? setTimeout(loadFaces, 60) : 0;
+  try {
+    const { photos } = await post("/api/photos", { addresses: batch.map(([a]) => a) });
+    for (const [a, els] of batch) { faces.set(a, photos[a] || ""); els.forEach(el => drawFace(el, photos[a])); }
+  } catch { /* the initials stay */ }
+}
+function face(cls, name, address) {
+  const el = h("span", { class: cls + " face", "aria-hidden": "true" }, initials(name));
+  const key = String(address || "").trim().toLowerCase();
+  if (!/@|\d{7}/.test(key)) return el;
+  if (faces.has(key)) drawFace(el, faces.get(key));
+  else {
+    if (!facesWanted.has(key)) facesWanted.set(key, []);
+    facesWanted.get(key).push(el);
+    facesTimer ||= setTimeout(loadFaces, 60);
+  }
+  return el;
+}
 function num(n) { return Number(n || 0).toLocaleString(); }
 function every(min) { return min < 60 ? `Every ${min} min` : min === 60 ? "Hourly" : min < 1440 ? `Every ${min / 60} h` : "Daily"; }
 function duration(sec) { return sec < 90 ? `${Math.round(sec)} s` : sec < 5400 ? `${Math.round(sec / 60)} min` : `${(sec / 3600).toFixed(1)} h`; }
@@ -1008,7 +1036,7 @@ async function mailboxesPage() {
     count.textContent = `${num(rows.length)} of ${num(d.mailboxes.length)}`;
     holder.replaceChildren(table([
       ["Mailbox", r => h("div", { style: "display:flex;gap:10px;align-items:center" },
-        h("span", { class: "avatar", style: "width:28px;height:28px;font-size:11px;background:var(--subtle);color:var(--text-2)" }, initials(r.address)),
+        face("avatar small", r.address, r.address),
         h("span", { class: "strong", style: "font-weight:500" }, r.address))],
       ["Type", r => nice(String(r.recipient_type || "").replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase())],
       ["State", r => stateBadge("scope", r.scope_state)],
@@ -1085,7 +1113,7 @@ function nameChips(m, limit) {
 
 function msgRow(r, onPick, extra) {
   const el = h("button", { class: "msg", type: "button" },
-    h("div", { class: "msg-top" }, h("span", { class: "msg-from" }, r.sender || "Unknown sender"), h("span", { class: "msg-time" }, short(r.received_at))),
+    h("div", { class: "msg-top" }, face("avatar small", r.sender, r.sender), h("span", { class: "msg-from" }, r.sender || "Unknown sender"), h("span", { class: "msg-time" }, short(r.received_at))),
     h("div", { class: "msg-subject" }, r.subject || "(no subject)"),
     extra || (r.summary_ai ? h("div", { class: "msg-summary" }, r.summary_ai) : null),
     nameChips(r, 2),
@@ -1282,7 +1310,7 @@ function messageView(id, m, opts = {}) {
     h("div", { class: "reader-head" },
       h("h2", {}, m.subject || "(no subject)"),
       h("div", { class: "reader-meta" },
-        h("span", { class: "avatar" }, initials(sender)),
+        face("avatar", sender, m.sender),
         h("div", { style: "min-width:200px;flex:1" }, h("div", { class: "who-name" }, sender),
           h("div", { class: "muted small" }, commDate(m.received_at,true)),
           h("div", { class: "muted small" }, "Mailbox · ",m.mailbox)),
@@ -2254,7 +2282,7 @@ function threadPost(item, {selected=false, term="", jump, filesOnly=false}={}) {
       "data-day":day,"aria-current":selected?"true":null},
     h("div",{class:"ci-post-head"},
       h("div",{class:"ci-post-author",title:d.sender?.address||author},
-        h("span",{class:"ci-initials","aria-hidden":"true"},initials(author)),h("strong",{},author)),
+        face("ci-initials",author,d.sender?.address),h("strong",{},author)),
       h("time",{datetime:time,title:commDate(time,true)},stamp.toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit"}))),
     speech,files,selected?h("small",{class:"ci-selected-note"},"Selected message"):null,
     jump?h("button",{class:"ci-jump",type:"button",onclick:()=>jump(item)},"Show in conversation",icon("right")):null);
@@ -2320,7 +2348,7 @@ function threadChart(data) {
       data.authors.map(a=>{
         const name=personLabel(a)||"Unknown sender", pct=100*a.sent/data.messages;
         return h("div",{class:"ci-stat-author"},
-          h("span",{class:"ci-initials","aria-hidden":"true"},initials(name)),
+          face("ci-initials",name,a.address),
           h("div",{class:"ci-author-info"},h("div",{},h("strong",{title:a.address||name},name),
             h("span",{},num(a.sent),h("small",{}," · "+pct.toLocaleString("en-US",{maximumFractionDigits:1})+"%"))),
             h("div",{class:"ci-sent-track"},h("div",{style:"width:"+pct+"%"}))));
@@ -2511,7 +2539,9 @@ function commLine(r) {
     r.provider === "teams" ? info.author : info.heading;
   return h("span",{class:"ci-row-inner"},
     h("span",{class:"ci-row-top"},r.provider==="dialpad"?dialpadTag(r):commTag(r.provider),h("time",{datetime:info.time,title:commDate(info.time,true)},commDate(info.time))),
-    h("strong",{class:"ci-row-title"},title),
+    ["email","teams"].includes(r.provider)
+      ? h("span",{class:"ci-row-person"},face("ci-initials",info.author,info.d.sender?.address||r.sender),h("strong",{class:"ci-row-title"},title))
+      : h("strong",{class:"ci-row-title"},title),
     h("span",{class:"ci-row-sub"},r.provider === "email" ? info.author + (info.audience ? " → " + info.audience : "")
       : r.provider === "fireflies" ? [info.author,info.d.duration_ms?meetingTime(info.d.duration_ms):""].filter(Boolean).join(" · ") : line ? dial : r.provider==="dialpad" && dial.includes(info.room) ? info.type : info.context),
     via(info.d,info.room) ? h("span",{class:"ci-via"},icon("building"),via(info.d,info.room)) : null,
@@ -2540,7 +2570,7 @@ function commHeader(r) {
   const chat=["chat_message","channel_message"].includes(r.kind);
   const head=h("header",{class:"ci-details-head","data-id":r.communication_id},
     h("div",{class:"ci-row-top"},r.provider==="dialpad"?dialpadTag(r):commTag(r.provider),h("span",{},type,d.reply ? " reply" : "")),
-    h("div",{class:"ci-byline"},h("span",{class:"ci-initials"},initials(author)),
+    h("div",{class:"ci-byline"},face("ci-initials",author,d.sender?.address||r.sender),
       h("div",{},h("strong",{},author),h("time",{datetime:time},commDate(time,true)))),
     h("dl",{class:"ci-meta"},
       d.sender?.address && d.sender?.name ? commMeta(meeting ? "Host" : "From",d.sender.address) : null,

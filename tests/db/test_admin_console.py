@@ -1480,6 +1480,7 @@ def test_long_lists_load_a_page_at_a_time(client: TestClient, database_ready: st
 # access to mail, action items, risks and reports; run timing, scope, people,
 # costs, label answers and the Lab stay with console admins).
 VIEWER_CALLS = {
+    ("POST", "/api/photos"),  # staff profile photos for addresses already on the page
     ("GET", "/api/conversations"),
     ("POST", "/api/conversations/summary"),  # read-only summary of an authorized published call
     ("GET", "/api/overview"),
