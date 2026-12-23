@@ -17,9 +17,7 @@ _ALLOWED = """(%(rules)s::jsonb @> jsonb_build_array(
     OR ci.reads_item(c.id,%(rules)s::jsonb,%(me)s,c.provider,%(risks)s))
     AND (%(mcp)s::jsonb IS NULL OR ci.mcp_reads_item(c.id,%(mcp)s::jsonb,
         %(me)s,c.provider,%(risks)s))
-    AND (%(source)s::text IS NULL OR c.provider=%(source)s)
-    AND (c.private_before IS NULL OR c.occurred_at>=c.private_before
-        OR c.private_to=%(oid)s)"""
+    AND (%(source)s::text IS NULL OR c.provider=%(source)s)"""
 
 
 def params(
@@ -29,7 +27,6 @@ def params(
     return {
         "rules": auth.policy if risks or not caller.risk_only else None,
         "me": auth.reader,
-        "oid": caller.oid,  # a private archive (migration 0061) opens for one account only
         "mcp": auth.mcp_rules,
         "source": provider,
         "risks": risks,

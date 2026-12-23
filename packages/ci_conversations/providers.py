@@ -539,7 +539,7 @@ def meeting_item(
     meeting: Row, users: dict[str, FirefliesUser], *, outside_hosts: bool = False
 ) -> Item | None:
     """``outside_hosts``: keep a meeting whose host has no Fireflies seat (someone who
-    left, or another company), under a container of its own. For a private archive only."""
+    left, or another company), under a container of its own. For the archive only."""
     start = occurred_at(meeting)
     owner = next(
         (
