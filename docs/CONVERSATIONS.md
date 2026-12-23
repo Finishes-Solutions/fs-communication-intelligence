@@ -147,7 +147,7 @@ Matthew requested 60 days on 2026-12-21, back to 2026-10-23 02:12 UTC.
 
 `ci conversations fireflies archive --days N --actor OPERATOR` imports Fireflies meetings from before the current history (31 to 1095 days, once; needs migration 0062 and a finished backfill). The `fireflies_backfill` timer reads 14 days at a time, for search only, and stops where the earlier import began (stream `archive`). The ordinary source rules decide who can read them.
 
-Only meetings the API key's account can open are found. A meeting whose host has no Fireflies seat is kept under `host:<address>`; ordinary imports still leave those out. A meeting that closes between listing and reading is skipped. Fireflies privacy settings do not change copies already imported here.
+Only meetings the API key's account can open are found. A meeting whose host has no Fireflies seat is kept under `host:<address>`; ordinary imports still leave those out. A meeting Fireflies lists but refuses to open is skipped, and its id is logged. Fireflies privacy settings do not change copies already imported here.
 
 Matthew requested this on 2026-12-23 for meetings back to February 2025. Migration 0061 briefly added a one-reader limit; 0062 removed it before any use.
 

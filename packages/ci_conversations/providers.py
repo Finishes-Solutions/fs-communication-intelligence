@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import re
 import time
 from collections.abc import Callable, Iterator
@@ -18,10 +19,11 @@ import jwt
 
 from ci_conversations.pipeline import Item, Line
 from ci_fireflies.analytics import measurements
-from ci_fireflies.api import FirefliesClient, FirefliesUser, TranscriptNotFound
+from ci_fireflies.api import FirefliesClient, FirefliesUser, TranscriptNotFound, Unauthorized
 from ci_fireflies.capture import listed_addresses, notes, occurred_at, segments
 from ci_processing.redaction import mask_credentials
 
+log = logging.getLogger(__name__)
 Row = dict[str, Any]
 GRAPH = "https://graph.microsoft.com/v1.0/"
 DIALPAD = "https://dialpad.com/api/v2/"
@@ -597,10 +599,14 @@ def meetings(
     for listed in client.list_transcripts(since=since, until=until):
         try:
             transcript = client.get_transcript(listed["id"])
-        except TranscriptNotFound:
-            if not archive:
+        except (TranscriptNotFound, Unauthorized) as exc:
+            # Fireflies lists a few old meetings it then refuses to open. The key itself
+            # just worked for the listing, so asking again cannot help. Any other refusal
+            # (a rejected key) still stops the import.
+            if not archive or (isinstance(exc, Unauthorized) and str(exc) != "forbidden"):
                 raise
-            continue  # made private or deleted since it was listed: asking again cannot help
+            log.warning("fireflies archive: skipped %s (%s)", listed["id"], exc)
+            continue
         item = meeting_item(transcript, users, outside_hosts=archive)
         if item and since <= item.occurred < until:
             yield item
