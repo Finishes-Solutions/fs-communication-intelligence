@@ -162,6 +162,63 @@ def _report_messages(
     )
 
 
+# published_tally (migration 0060): what each grouping needs beyond the date, the
+# mailbox and the action and risk labels.
+_TALLY_PARTS = {
+    "sender": "sender",
+    "sender_domain": "sender",
+    "property": "properties",
+    "entity": "entities",
+}
+_TALLY = (
+    "published_tally(%(since)s::timestamptz, %(until)s::timestamptz, %(mailbox)s::text,"
+    " %(sender)s::text, %(property)s::text, %(entity)s::text, %(tally_parts)s::text[],"
+    " %(tally_labels)s::text[])"
+)
+
+
+def _tally(conn: Connection, group_by: str, filters: Filters) -> tuple[str, dict[str, Any]] | None:
+    """The emails to count with only the columns ``report_groups`` reads, or None
+    before migration 0060. The same emails and copies as ``_messages_fast``;
+    identifiers are compared bytewise, which sorts three times faster."""
+    row = conn.execute(
+        "SELECT to_regprocedure('ci.published_tally(timestamptz, timestamptz, text, text,"
+        " text, text, text[], text[])') IS NOT NULL AS ok"
+    ).fetchone()
+    if not (row and row["ok"]):
+        return None
+    # Collapsing the copies of two years sorts most of a million rows.
+    conn.execute("SELECT set_config('work_mem', '64MB', true)")
+    parts = {_TALLY_PARTS[group_by]} if group_by in _TALLY_PARTS else set()
+    # The caller's filters are checked again on the rows, so they need their columns.
+    parts |= {
+        part
+        for part, value in (
+            ("sender", filters.sender),
+            ("properties", filters.property),
+            ("entities", filters.entity),
+        )
+        if value
+    }
+    copy = ", pc.communication_id" if group_by == "mailbox" else ""
+    return (
+        f"""
+        SELECT DISTINCT ON (coalesce(pc.internet_message_id, pc.communication_id::text) COLLATE "C",
+                            coalesce(pc.content_fingerprint, '') COLLATE "C"{copy})
+               pc.occurred_at, pc.mailbox_address, pc.sender, pc.yes_labels, pc.disposition,
+               pc.properties, pc.entities
+        FROM {_TALLY} pc
+        WHERE {_EMAIL_AUTH.format(a="pc")} {_row_filters("pc")}
+        ORDER BY coalesce(pc.internet_message_id, pc.communication_id::text) COLLATE "C",
+                 coalesce(pc.content_fingerprint, '') COLLATE "C"{copy}, pc.occurred_at DESC,
+                 pc.communication_id""",  # noqa: S608 - fragments are constants
+        {
+            "tally_parts": sorted(parts),
+            "tally_labels": None if group_by == "label" else [*ACTION_LABELS, *RISK_LABELS],
+        },
+    )
+
+
 def _dataset_where(
     conn: Connection, dataset: str, person: str | None
 ) -> tuple[str, dict[str, Any]]:
@@ -333,7 +390,10 @@ def report_groups(
     join, key = _group_sql(group_by)  # after authorize: it notes migration 0034
     groups: list[dict[str, Any]] = []
     if not auth.empty:
-        messages, source = _report_messages(
+        slim = (
+            _tally(conn, group_by, filters) if dataset == "messages" and not filters.label else None
+        )
+        messages, source = slim or _report_messages(
             conn, dataset, where, "person_key" in extra, filters, group_by == "mailbox"
         )
         found = conn.execute(

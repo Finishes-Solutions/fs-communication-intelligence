@@ -5,7 +5,7 @@ to search, have a view that groups files into folders by project, and company, e
 
 Rows come from ``ci.published_files`` (migration 0032): attachments of published
 emails, without signature images. As everywhere, the caller's grants and reader
-limits (``_AUTH``) are applied before anything is listed or counted, and every
+limits (``_EMAIL_AUTH``) are applied before anything is listed or counted, and every
 call is audited with ids and counts, never the search words.
 
 A file attached to several emails, or held in several mailboxes, is listed once
@@ -24,7 +24,7 @@ from ci_core.db import Connection
 from ci_retrieval import sources
 from ci_retrieval.identity import Principal
 from ci_retrieval.search import (
-    _AUTH,
+    _EMAIL_AUTH,
     Authorization,
     Filters,
     _audit,
@@ -116,7 +116,16 @@ def _ready(conn: Connection) -> None:
         raise FilesUnavailable("the Files page needs database migration 0032")
 
 
-def _base(search_in: str) -> str:
+def _by_name(conn: Connection) -> bool:
+    """True once migration 0060 is applied: a search by name starts from the matches."""
+    row = conn.execute(
+        "SELECT to_regprocedure('ci.published_files_named(timestamptz, timestamptz, text)')"
+        " IS NOT NULL AS ok"
+    ).fetchone()
+    return bool(row and row["ok"])
+
+
+def _base(search_in: str, *, by_name: bool = False) -> str:
     """Authorized attachment rows of the period that match the search (alias f).
     By name: the file name, the email's subject or the sender contains the words.
     By text: the file's extracted text matches them (full text, in the function)."""
@@ -127,10 +136,14 @@ def _base(search_in: str) -> str:
         if search_in == "names"
         else ""
     )
+    source = (
+        "published_files_named(%(since)s::timestamptz, %(until)s::timestamptz, %(like)s::text)"
+        if by_name
+        else "published_files(%(since)s::timestamptz, %(until)s::timestamptz, %(text)s::text)"
+    )
     return f"""
-        SELECT f.* FROM published_files(%(since)s::timestamptz, %(until)s::timestamptz,
-                                        %(text)s::text) f
-        WHERE {_AUTH.format(a="f")} {names}"""  # noqa: S608 - fragments are constants
+        SELECT f.* FROM {source} f
+        WHERE {_EMAIL_AUTH.format(a="f")} {names}"""  # noqa: S608 - fragments are constants
 
 
 def _params_for(
@@ -201,6 +214,7 @@ def list_files(
     rows: list[dict[str, Any]] = []
     more = False
     if not auth.empty:
+        by_name = search_in == "names" and bool((q or "").strip()) and _by_name(conn)
         params = _params_for(auth, since, until, q, search_in) | {"tz": tz, "group": group}
         conditions = [_in_folder(group_by).removeprefix("WHERE ")] if group_by else []
         for name, text in wanted.items():
@@ -209,14 +223,15 @@ def list_files(
         within = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         found = conn.execute(
             f"""
-            WITH f AS MATERIALIZED ({_base(search_in)}),
+            WITH f AS MATERIALIZED ({_base(search_in, by_name=by_name)}),
             g AS (SELECT * FROM f {within}),
             n AS (SELECT file_key,
                          count(DISTINCT coalesce(internet_message_id,
                                                  communication_id::text)) AS emails
                   FROM g GROUP BY file_key),
             newest AS (SELECT DISTINCT ON (g.file_key) g.*
-                       FROM g ORDER BY g.file_key, g.occurred_at DESC, g.communication_id)
+                       FROM g ORDER BY g.file_key, g.occurred_at DESC, g.communication_id,
+                                g.attachment_id)
             SELECT newest.*, n.emails FROM newest JOIN n USING (file_key)
             ORDER BY newest.occurred_at DESC, newest.file_key
             LIMIT %(limit)s OFFSET %(offset)s
@@ -366,11 +381,12 @@ def file_folders(
     folders: list[dict[str, Any]] = []
     total = 0
     if not auth.empty:
+        by_name = search_in == "names" and bool((q or "").strip()) and _by_name(conn)
         params = _params_for(auth, since, until, q, search_in) | {"tz": tz}
         order = "1 DESC" if group_by == "month" else "files DESC, label"
         found = conn.execute(
             f"""
-            WITH f AS MATERIALIZED ({_base(search_in)})
+            WITH f AS MATERIALIZED ({_base(search_in, by_name=by_name)})
             SELECT {key} AS key, mode() WITHIN GROUP (ORDER BY {label}) AS label,
                    count(DISTINCT f.file_key) AS files, max(f.occurred_at) AS last_at,
                    count(*) OVER () AS total

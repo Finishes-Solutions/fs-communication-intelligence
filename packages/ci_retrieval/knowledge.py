@@ -439,18 +439,35 @@ def get_profile(
         return None
     p = params | {"id": entity_id, "kind": None}
     facts = _facts(conn, src, p, entity_id)
-    related_rows = conn.execute(
+    # One read of everything named in this entry's emails gives the entries most often
+    # mentioned with it and the names of those and of the facts' other side. A name is
+    # the spelling used most in these emails (or the operator's): the related entries
+    # are the most mentioned of all, and reading every email of theirs took 13 of 29 s.
+    names, rows = _described(
+        conn,
         f"""
-        SELECT entity_id, count(*) AS shared
-        FROM (SELECT DISTINCT entity_id, msg FROM ({src.mentions(near=True)}) m
-              WHERE entity_id <> %(id)s) d
-        GROUP BY entity_id ORDER BY shared DESC, entity_id LIMIT 15
-        """,  # noqa: S608 - fragments are constants; values are bound parameters
-        p,
-    ).fetchall()
-    names = _describe(
-        conn, src, params, [f["other_id"] for f in facts] + [r["entity_id"] for r in related_rows]
+        n AS MATERIALIZED ({src.mentions(near=True)}),
+        shared AS (
+            SELECT entity_id, count(*) AS shared
+            FROM (SELECT DISTINCT entity_id, msg FROM n WHERE entity_id <> %(id)s) d
+            GROUP BY entity_id ORDER BY shared DESC, entity_id LIMIT 15),
+        m AS MATERIALIZED (
+            SELECT n.* FROM n
+            WHERE n.entity_id = ANY(%(ids)s::bigint[])
+               OR n.entity_id IN (SELECT entity_id FROM shared))""",  # noqa: S608
+        p | {"ids": [f["other_id"] for f in facts]},
+        extra="""
+        UNION ALL
+        SELECT 'related', entity_id, NULL, shared, NULL, NULL, NULL, NULL, NULL, NULL
+        FROM shared""",
     )
+    related_rows = sorted(
+        ({"entity_id": r["entity_id"], "shared": r["n"]} for r in rows),
+        key=lambda r: (-r["shared"], r["entity_id"]),
+    )
+    missing = [f["other_id"] for f in facts if f["other_id"] not in names]
+    if missing:
+        names |= _describe(conn, src, params, missing)
     fact_list = []
     for f in facts:
         other = names.get(f["other_id"])
