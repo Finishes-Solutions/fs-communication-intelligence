@@ -221,20 +221,24 @@ def list_files(
             conditions.append(_contains(name))
             params[f"c_{name}"] = _like(text.lower())
         within = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        # The page first, then how many emails carry each of its files: joining the
+        # counts of every file took over 40 s for a word most file names contain.
         found = conn.execute(
             f"""
             WITH f AS MATERIALIZED ({_base(search_in, by_name=by_name)}),
             g AS (SELECT * FROM f {within}),
+            page AS MATERIALIZED (
+                SELECT * FROM (SELECT DISTINCT ON (g.file_key) g.*
+                               FROM g ORDER BY g.file_key, g.occurred_at DESC,
+                                        g.communication_id, g.attachment_id) newest
+                ORDER BY occurred_at DESC, file_key
+                LIMIT %(limit)s OFFSET %(offset)s),
             n AS (SELECT file_key,
                          count(DISTINCT coalesce(internet_message_id,
                                                  communication_id::text)) AS emails
-                  FROM g GROUP BY file_key),
-            newest AS (SELECT DISTINCT ON (g.file_key) g.*
-                       FROM g ORDER BY g.file_key, g.occurred_at DESC, g.communication_id,
-                                g.attachment_id)
-            SELECT newest.*, n.emails FROM newest JOIN n USING (file_key)
-            ORDER BY newest.occurred_at DESC, newest.file_key
-            LIMIT %(limit)s OFFSET %(offset)s
+                  FROM g WHERE file_key IN (SELECT file_key FROM page) GROUP BY file_key)
+            SELECT page.*, n.emails FROM page JOIN n USING (file_key)
+            ORDER BY page.occurred_at DESC, page.file_key
             """,  # noqa: S608 - fragments are constants; values are bound parameters
             params | {"limit": limit + 1, "offset": offset},
         ).fetchall()
