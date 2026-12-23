@@ -51,6 +51,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ci_admin import billing, calibration, connections, costs, lab, models, reports
+from ci_admin import pages as console_pages
 from ci_conversations import schedule as polling
 from ci_core import ops
 from ci_core.db import Connection, pooled, required
@@ -440,9 +441,19 @@ def build_admin_app(
             return JSONResponse({"error": "risk-only access cannot open emails or files"}, 403)
         return principal
 
+    def need_page(principal: Principal, *pages: str) -> None:
+        """Refuses a page an admin turned off for this person (migration 0059)."""
+        if ADMIN_ROLE in principal.roles:
+            return
+        with connector("ci_operator") as conn:
+            if not set(pages) & set(console_pages.allowed(conn, principal.oid)):
+                raise HTTPException(403, "this page is not available to you")
+
     def endpoint(
-        handler: Handler, allowed: tuple[str, ...] = (ADMIN_ROLE,)
+        handler: Handler, allowed: tuple[str, ...] = (ADMIN_ROLE,), *pages: str
     ) -> Callable[[Request], Awaitable[Response]]:
+        """``pages``: the console pages this call serves. The caller needs one of them."""
+
         async def run(request: Request) -> Response:
             principal = await authenticate(request, allowed)
             if isinstance(principal, Response):
@@ -468,6 +479,8 @@ def build_admin_app(
                     if settings.audit_request_days > 0
                     else None
                 )
+                if pages:
+                    need_page(principal, *pages)
                 with activity.recording("console", asked):
                     return handler(request, principal, body)
 
@@ -482,6 +495,20 @@ def build_admin_app(
         return run
 
     # ----- operations (ci_operator) ------------------------------------------
+
+    def me(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        """The optional pages the signed-in person may open, for the menu."""
+        if ADMIN_ROLE in principal.roles:
+            return {"pages": list(console_pages.PAGES)}
+        with connector("ci_operator") as conn:
+            return {"pages": console_pages.allowed(conn, principal.oid)}
+
+    def person_pages(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
+        with connector("ci_operator") as conn:
+            if request.method == "POST":
+                console_pages.save(conn, _actor(principal), body.get("oid"), body.get("pages"))
+                conn.commit()
+            return console_pages.inventory(conn)
 
     def overview(request: Request, principal: Principal, body: dict[str, Any]) -> Any:
         with connector("ci_operator") as conn:
@@ -693,13 +720,19 @@ def build_admin_app(
         from ci_retrieval import conversations
 
         q = request.query_params
+        section = q.get("section", "") if q.get("view") == "shared" else ""
+        if section == "reports":
+            need_page(principal, "reports", "overview")  # the Overview's counts
+        elif section in console_pages.PAGES:
+            need_page(principal, section)
+        elif q.get("source") == "risks":
+            need_page(principal, "risks")
         with connector("ci_search") as conn:
             limit = _int(request, "limit", 20, 1, 25)
             offset = _int(request, "offset", 0, 0, 100000)
             if q.get("view") == "shared":
                 from ci_retrieval import shared
 
-                section = q.get("section", "")
                 if section == "review" and ADMIN_ROLE not in principal.roles:
                     raise HTTPException(403, "this needs console admin access")
                 result = shared.collection(
@@ -1761,9 +1794,11 @@ def build_admin_app(
         Route("/app.css", asset("app.css", "text/css")),
         Route("/config.json", config),
         Route("/healthz", health),
-        Route("/api/overview", endpoint(overview, CONSOLE)),
+        Route("/api/me", endpoint(me, (*CONSOLE, "Communications.Reader.Scoped"))),
+        Route("/api/console-pages", endpoint(person_pages), methods=["GET", "POST"]),
+        Route("/api/overview", endpoint(overview, CONSOLE, "overview", "pipeline")),
         Route("/api/labels", endpoint(labels, READER_PAGE)),
-        Route("/api/connections", endpoint(connections_page, CONSOLE)),
+        Route("/api/connections", endpoint(connections_page, CONSOLE, "connections")),
         Route("/api/runs", endpoint(runs)),
         Route("/api/runs/capture", endpoint(run_now), methods=["POST"]),
         Route("/api/source-schedules", endpoint(source_schedules), methods=["GET", "PUT"]),
@@ -1790,14 +1825,14 @@ def build_admin_app(
             "/api/messages/{id}/files/{file_id}/preview",
             endpoint(attachment_preview, READER_PAGE),
         ),
-        Route("/api/actionable", endpoint(actionable, CONSOLE)),
-        Route("/api/files", endpoint(files, CONSOLE)),
-        Route("/api/files/folders", endpoint(file_folders, CONSOLE)),
+        Route("/api/actionable", endpoint(actionable, CONSOLE, "actionable")),
+        Route("/api/files", endpoint(files, CONSOLE, "files")),
+        Route("/api/files/folders", endpoint(file_folders, CONSOLE, "files")),
         Route("/api/feedback/{id}", endpoint(feedback), methods=["GET", "PUT"]),
-        Route("/api/knowledge", endpoint(knowledge_list, CONSOLE)),
-        Route("/api/knowledge/graph", endpoint(knowledge_graph, CONSOLE)),
+        Route("/api/knowledge", endpoint(knowledge_list, CONSOLE, "knowledge")),
+        Route("/api/knowledge/graph", endpoint(knowledge_graph, CONSOLE, "knowledge")),
         Route("/api/knowledge/merge", endpoint(knowledge_merge_many), methods=["POST"]),
-        Route("/api/knowledge/{id}", endpoint(knowledge_entry_page, CONSOLE)),
+        Route("/api/knowledge/{id}", endpoint(knowledge_entry_page, CONSOLE, "knowledge")),
         Route("/api/knowledge/{id}/{action}", endpoint(knowledge_action), methods=["POST"]),
         Route("/api/review/next", endpoint(review_next)),
         Route("/api/reader-policies", endpoint(policies), methods=["GET", "POST"]),
@@ -1812,13 +1847,15 @@ def build_admin_app(
         Route("/api/calibration", endpoint(calibration_report)),
         Route("/api/lab/classify", endpoint(lab_classify), methods=["POST"]),
         Route("/api/lab/reclassify", endpoint(lab_reclassify), methods=["POST"]),
-        Route("/api/risks", endpoint(risks, CONSOLE)),
+        Route("/api/risks", endpoint(risks, CONSOLE, "risks")),
         Route("/api/costs", endpoint(cost_page)),
         Route("/api/costs/prices", endpoint(cost_prices), methods=["PUT"]),
         Route("/api/models", endpoint(model_page), methods=["GET", "PUT"]),
         Route("/api/models/{deployment}/price", endpoint(model_price), methods=["PUT"]),
-        Route("/api/reports/preview", endpoint(report_preview, CONSOLE), methods=["POST"]),
-        Route("/api/reports/export", endpoint(report_export, CONSOLE), methods=["POST"]),
+        Route(
+            "/api/reports/preview", endpoint(report_preview, CONSOLE, "reports"), methods=["POST"]
+        ),
+        Route("/api/reports/export", endpoint(report_export, CONSOLE, "reports"), methods=["POST"]),
         *(Route(f"/{name}", page) for name in PAGES),
         Route("/read/{id}", page),  # the read-only email page MCP results link to
         # Agent download links: no sign-in, a signed short-lived link (ci_retrieval.file_links).

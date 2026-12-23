@@ -1452,7 +1452,7 @@ async function peoplePanel() {
 const ACCESS = [
   ["scoped", "Communications.Reader.Scoped", "App entry", "Open Communication Intelligence with only the source rules saved below."],
   ["console", "Communications.Admin", "Console admin", "The whole admin console: run timing, scope, mail rules, people, costs, Label Review and the Lab, plus everything Console Viewer sees."],
-  ["viewer", "Communications.Viewer", "Console viewer", "Opens the read-only console and shared intelligence pages. Source rules control which records appear."],
+  ["viewer", "Communications.Viewer", "Console viewer", "Opens the read-only console. Choose their pages under People, Manage. Source rules control which records appear."],
   ["search", "Communications.Reader.All", "AI search", "Searching every enrolled mailbox from Claude, ChatGPT and Copilot, minus their reader limits."],
   ["own","Communications.Reader.Own","Own mailbox","Read mail addressed to the signed-in mailbox within the configured policy."],
   ["files", "Communications.Files", "File links", "Opening email and file links without the console. Which emails open follows their AI Search access."],
@@ -2780,7 +2780,23 @@ function policySet(policies,id) {
   const own=policies.find(p=>p.policy_key==="person:"+id);
   return own?[own]:policies.filter(p=>p.policy_key.startsWith("group:")&&p.members.includes(id));
 }
-function accessDirectory(acc,inventory,limits,direct,risk,choose) {
+// Which optional console pages one person has. Everyone starts with all of them.
+function consolePages(person, pages) {
+  const saved = pages.people[person.id];
+  const boxes = Object.entries(pages.choices).map(([key, name]) =>
+    [key, name, h("input", { type: "checkbox", checked: !saved || saved.includes(key) })]);
+  const save = guard(async () => {
+    const chosen = boxes.filter(([, , box]) => box.checked).map(([key]) => key);
+    pages.people = (await post("/api/console-pages", { oid: person.id, pages: chosen })).people;
+    toast("Console pages saved");
+  });
+  return h("form", { class: "ci-console-pages", onsubmit: e => { e.preventDefault(); save(); } },
+    h("h3", {}, "Console pages"),
+    h("p", { class: "muted small" }, "Communications and Search are always included. Unchecked pages are removed from this person's menu and cannot be opened by link. AI tools are set under MCP limits."),
+    h("div", { class: "ci-page-choices" }, boxes.map(([, name, box]) => h("label", { class: "check" }, box, name))),
+    h("button", { class: "btn sm primary", type: "submit" }, "Save pages"));
+}
+function accessDirectory(acc,inventory,limits,direct,risk,pages,choose) {
   const people=new Map((acc?.people||[]).map(p=>[p.id,p]));
   const catalog=["email","teams","dialpad","fireflies"];
   const grantLabels={own:"Own",all:"All",account:"Selected",among:"Among",any:"Involving",thread:"One thread",risks:"Risks",signals:"Signals"};
@@ -2849,7 +2865,9 @@ function accessDirectory(acc,inventory,limits,direct,risk,choose) {
         h("div",{},h("h3",{},"MCP limits"),
           r.limited?[permissions(mcp,true),h("p",{},tools.length?"Tools can only read matching reader grants.":"No matching tools.")]:
             h("p",{},"Uses the reader’s permissions and role restrictions."),
-          editable?button("Edit MCP limits",()=>choose("mcp",p.id)):null))));
+          editable?button("Edit MCP limits",()=>choose("mcp",p.id)):null)),
+      p.roles.console?h("p",{class:"muted small"},"Console admins can open every page."):
+        editable&&(p.roles.viewer||p.roles.scoped)?consolePages(p,pages):null));
     detail.hidden=false;detail.scrollIntoView({block:"nearest"});
   }
   function paint(){
@@ -2878,8 +2896,8 @@ function accessDirectory(acc,inventory,limits,direct,risk,choose) {
 }
 
 async function peoplePage() {
-  const [limits,risk,direct,inventory]=await Promise.all([api("/api/reader-limits").then(d=>d.reader_limits),
-    api("/api/risk-fields"),api("/api/direct-grants").then(d=>d.direct_grants),api("/api/reader-policies")]);
+  const [limits,risk,direct,inventory,pages]=await Promise.all([api("/api/reader-limits").then(d=>d.reader_limits),
+    api("/api/risk-fields"),api("/api/direct-grants").then(d=>d.direct_grants),api("/api/reader-policies"),api("/api/console-pages")]);
   let acc=null,problem=graphNote;
   if(graphToken())try{acc=await loadAccess();}catch(e){if(aborted(e))throw e;problem=e.message;}
   const tabs=h("div",{class:"ci-access-tabs","aria-label":"Manage access"}),body=h("div",{});
@@ -2897,7 +2915,7 @@ async function peoplePage() {
   function choose(view,id=""){
     for(const b of tabs.children)b.setAttribute("aria-pressed",String(b.dataset.key===view));
     let panel;
-    if(view==="overview") panel=accessDirectory(acc,inventory,limits,direct,risk,choose);
+    if(view==="overview") panel=accessDirectory(acc,inventory,limits,direct,risk,pages,choose);
     else if(view==="groups") panel=groupList();
     else if(view==="limits")panel=h("div",{},readerLimitsCard(limits),riskFieldsCard(risk,acc),directGrantsCard(direct));
     else if(view==="profiles"){panel=h("div",{},"Loading…");peoplePanel().then(x=>panel.replaceChildren(x)).catch(()=>{panel.textContent="Could not load profiles.";});}
@@ -5445,8 +5463,16 @@ const ADMIN_PAGES = new Set(NAV_ALL.filter(n => n && n[3]).map(n => n[0]).concat
 let NAV = NAV_ALL;
 const scopedOnly = () => !isConsole() && tokenRoles().includes("Communications.Reader.Scoped");
 const scopedPage = name => name==="search" || name==="conversations" || Object.hasOwn(LIBRARY,name);
-const visibleNav = () => NAV_ALL.filter(n => !n || (
-  (!n[3] || isAdmin()) && (!scopedOnly() || scopedPage(n[0].split("?")[0]))));
+// The pages an admin can turn off per person (ci_admin.pages). The server refuses their
+// data too; this keeps them out of the menu. Until /api/me answers, none of them show.
+const OPTIONAL_PAGES = new Set(["files","actionable","risks","knowledge","reports","overview","pipeline","messages","connections"]);
+let MY_PAGES = new Set();
+function canOpen(name) {
+  if (isAdmin()) return true;
+  if (ADMIN_PAGES.has(name) || (scopedOnly() && !scopedPage(name))) return false;
+  return !OPTIONAL_PAGES.has(name) || MY_PAGES.has(name);
+}
+const visibleNav = () => NAV_ALL.filter(n => !n || canOpen(n[0].split("?")[0]));
 const NAV_GROUPS = ["Sources", "Intelligence", "Operations", "Email tools", "Settings"];
 const PAGES = { conversations: conversationsPage, overview, pipeline: pipelinePage, schedule: schedulePage, costs: costsPage, mailboxes: mailboxesPage, messages: messagesPage, search: searchPage, files: filesPage,
   actionable: actionablePage, unpublished: unpublishedPage, lab: labPage, connections: connectionsPage,
@@ -5486,7 +5512,7 @@ function drawNav() {
 }
 // The phone's bottom bar: the first four main pages this person has, then the whole menu.
 const TABS = [["overview","Overview","overview"],["conversations","Messages","inbox"],["search","Search","search"],
-  ["actionable","Actions","check"],["risks","Risks","alert"]];
+  ["actionable","Actions","check"],["risks","Risks","alert"],["files","Files","folder"]];
 function drawTabbar() {
   const allowed = new Set(NAV.filter(Boolean).map(n => n[0]));
   const more = h("button", { type: "button", id: "tab-more", "aria-expanded": "false", "aria-controls": "tabs who",
@@ -5511,7 +5537,9 @@ async function route() {
   current.ctl.abort();
   const mine = current = { path: location.pathname + location.search, ctl: new AbortController(), shown: false, done: false };
   const requestedPage=location.pathname.split("/")[1]||"conversations";
-  const name = scopedOnly() && !isReader() && !scopedPage(requestedPage) ? "conversations" : requestedPage;
+  // Sign-in lands on the Overview: people without it start at their communications.
+  const name = !isReader() && !canOpen(requestedPage) && (scopedOnly() || requestedPage === "overview") ? "conversations" : requestedPage;
+  if (name !== requestedPage) history.replaceState(null, "", "/" + name);
   const source = pageParams().get("source");
   const navName = name === "conversations"
     ? (source==="risks" ? "risks" : commLink(SOURCE_FILTERS.includes(source)?source:"all").slice(1))
@@ -5534,7 +5562,7 @@ async function route() {
     }
   }, 150);
   try {
-    if (ADMIN_PAGES.has(name) && !isAdmin()) adminOnlyPage(entry ? entry[1] : "This page");
+    if (!isReader() && !canOpen(navName === "risks" ? navName : name)) unavailablePage();
     else if(Object.hasOwn(LIBRARY,name) && (scopedOnly() || !location.search || pageParams().has("collection"))) await sharedPage(name);
     else await (PAGES[name] || overview)();
   }
@@ -5548,10 +5576,11 @@ async function route() {
   }
 }
 
-// A console viewer who follows a link to an admin page sees why it does not open.
-function adminOnlyPage(title) {
-  show(pageHead(title, null), card({}, emptyState("Console admins only",
-    "Your console access lets you read authorized communications and shared intelligence. Ask a console admin if you need to change settings.", "shield")));
+// A link to a page this person does not have. It does not say which page it is.
+function unavailablePage() {
+  show(pageHead("Page not available", null), card({}, emptyState("This page is not part of your access",
+    "Ask a console admin if you need it.", "shield"),
+    h("div", { style: "text-align:center;padding-bottom:20px" }, h("a", { class: "btn", href: "/conversations" }, "Go to communications"))));
 }
 
 // For links opened inside an app's own browser (ChatGPT, Teams...), which has no
@@ -5600,6 +5629,10 @@ async function render() {
   }
   shell.classList.remove("signed-out");
   shell.classList.toggle("reader-only", isReader());
+  if (!isAdmin() && !isReader()) {
+    try { MY_PAGES = new Set((await api("/api/me", { signal: null })).pages); }
+    catch (e) { if (e.message === "signing in") return; MY_PAGES = new Set(); }
+  }
   drawNav();
   nav.hidden = false;
   if (canSearch()) drawTopbar(); else document.getElementById("topbar").hidden = true;

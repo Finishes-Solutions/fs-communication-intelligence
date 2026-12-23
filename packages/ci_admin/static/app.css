@@ -1103,6 +1103,9 @@ tr.detail-row td { background: var(--bg-soft, rgba(127, 127, 127, .06)); padding
 .ci-person-name small,.ci-rule-summary small,.ci-exception{display:block;font-size:12px;color:var(--muted);margin-top:4px}
 .ci-person-detail{margin-top:18px}
 .ci-access-grid{display:grid;grid-template-columns:1fr 1.25fr 1.25fr;gap:20px;line-height:1.6;overflow-wrap:anywhere}
+.ci-console-pages{border-top:1px solid var(--line);margin-top:20px;padding-top:18px}
+.ci-console-pages h3{font-size:14px;margin:0 0 6px}
+.ci-page-choices{display:flex;flex-wrap:wrap;gap:12px 22px;margin:14px 0}
 .ci-access-grid h3{font-size:14px;margin:0 0 10px}
 .ci-rule-summary{margin-bottom:12px}
 .ci-access-grid>div+div{border-left:1px solid var(--line);padding-left:20px}
