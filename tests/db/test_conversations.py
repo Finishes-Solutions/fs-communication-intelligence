@@ -1402,7 +1402,7 @@ def test_meeting_archive_is_search_only_and_follows_source_rules(
     from types import SimpleNamespace
 
     from ci_conversations import sync as module
-    from ci_fireflies.api import FirefliesUser, TranscriptNotFound
+    from ci_fireflies.api import FirefliesUser, TranscriptNotFound, Unauthorized
     from ci_fireflies.fixture import FixtureFirefliesClient
 
     account = "archive-company"
@@ -1440,12 +1440,13 @@ def test_meeting_archive_is_search_only_and_follows_source_rules(
         meeting("older", 45),
         meeting("departed", 200, "gone@example.net"),
         meeting("closed", 210),
+        meeting("refused", 215),
         meeting("ancient", 500),
     ]
     client = FixtureFirefliesClient(
         [FirefliesUser("seat", seat, "Host", False)],
         {m["id"]: m for m in found},
-        {"closed": TranscriptNotFound("not_found")},
+        {"closed": TranscriptNotFound("not_found"), "refused": Unauthorized("auth_failed")},
     )
     from ci_conversations.pipeline import MeetingBackends
     from ci_conversations.providers import meetings
@@ -1478,6 +1479,10 @@ def test_meeting_archive_is_search_only_and_follows_source_rules(
             NOW,
         )
         assert module.backfill_pending(c, "fireflies", account)
+        with pytest.raises(Unauthorized):  # a rejected key stops the import
+            module._backfill(c, settings, "fireflies", account)
+        c.rollback()
+        client.fail_ids["refused"] = Unauthorized("forbidden")
         assert module._backfill(c, settings, "fireflies", account) == {"search_only": 2}
         assert not module.backfill_pending(c, "fireflies", account)
         assert module._backfill(c, settings, "fireflies", account) == {}
