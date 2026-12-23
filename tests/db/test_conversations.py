@@ -1394,3 +1394,109 @@ def test_departments_label_stored_records_and_filter_by_access(
         rows = conversations.find(c, who, EMBEDDER, department="marketing")["results"]
         assert len(rows) == 2 and all(r["details"]["department"] == "Marketing" for r in rows)
         assert not conversations.find(c, stranger, EMBEDDER, department="Marketing")["results"]
+
+
+def test_meeting_archive_is_search_only_and_follows_source_rules(
+    company: Any, monkeypatch: Any
+) -> None:
+    from types import SimpleNamespace
+
+    from ci_conversations import sync as module
+    from ci_fireflies.api import FirefliesUser, TranscriptNotFound
+    from ci_fireflies.fixture import FixtureFirefliesClient
+
+    account = "archive-company"
+    seat = "archive-owner@example.org"
+    wide = Principal(str(uuid4()), "wide@example.org", (READER_SCOPED,))
+    host = Principal(str(uuid4()), seat, (READER_SCOPED,))
+    stranger = Principal(str(uuid4()), "stranger@example.org", (READER_SCOPED,))
+
+    def meeting(name: str, days: int, host: str = seat) -> dict[str, Any]:
+        return {
+            "id": name,
+            "title": f"Archive {name}",
+            "date": (NOW - timedelta(days=days)).timestamp() * 1000,
+            "duration": 20,
+            "organizer_email": host,
+            "host_email": None,
+            "participants": [host],
+            "meeting_attendees": [{"displayName": None, "email": host, "name": None}],
+            "speakers": [],
+            "sentences": [
+                {
+                    "index": 0,
+                    "speaker_id": 0,
+                    "speaker_name": "Host",
+                    "text": f"Culvert review {name}",
+                    "start_time": 0,
+                    "end_time": 4,
+                }
+            ],
+            "summary": {},
+        }
+
+    found = [
+        meeting("recent", 3),
+        meeting("older", 45),
+        meeting("departed", 200, "gone@example.net"),
+        meeting("closed", 210),
+        meeting("ancient", 500),
+    ]
+    client = FixtureFirefliesClient(
+        [FirefliesUser("seat", seat, "Host", False)],
+        {m["id"]: m for m in found},
+        {"closed": TranscriptNotFound("not_found")},
+    )
+    from ci_conversations.pipeline import MeetingBackends
+    from ci_conversations.providers import meetings
+
+    settings: Any = SimpleNamespace(fireflies_account_ref=account)
+    backend = MeetingBackends(FakeScreener(), None, EMBEDDER)
+    monkeypatch.setattr("ci_cli.backends.fireflies_client", lambda _s: client)
+    monkeypatch.setattr(module, "meeting_backends", lambda _s: backend)
+    with company("ci_operator") as c:
+        activate(c, "fireflies", account, "operator", NOW)
+        for bad in (30, 1096):
+            with pytest.raises(ValueError, match="1095"):
+                module.request_archive(c, account, "operator", bad, NOW)
+        save(c, ADMIN, policy(wide, {"source": "fireflies", "mode": "all"}))
+        for reader in (host, stranger):
+            save(c, ADMIN, policy(reader, {"source": "fireflies", "mode": "own"}))
+        since = module.request_archive(c, account, "operator", 400, NOW)
+        assert since == NOW - timedelta(days=400)
+        with pytest.raises(ValueError, match="already requested"):
+            module.request_archive(c, account, "operator", 500, NOW)
+        assert c.execute("SELECT 1 FROM audit_events WHERE action='meeting_archive'").fetchone()
+    with company("ci_ingest") as c:
+        module.batch(
+            c,
+            backend,
+            "fireflies",
+            account,
+            meetings(client, NOW - timedelta(days=30), NOW),
+            "history",
+            NOW,
+        )
+        assert module.backfill_pending(c, "fireflies", account)
+        assert module._backfill(c, settings, "fireflies", account) == {"search_only": 2}
+        assert not module.backfill_pending(c, "fireflies", account)
+        assert module._backfill(c, settings, "fireflies", account) == {}
+        ids = {
+            r["native_id"]: str(r["id"])
+            for r in c.execute(
+                "SELECT native_id,id FROM communications WHERE native_id=ANY(%s)",
+                (list(client.transcripts),),
+            ).fetchall()
+        }
+        assert ids.keys() == {"recent", "older", "departed"}
+        assert not c.execute(
+            """SELECT 1 FROM classification_runs r JOIN communications m
+               ON m.active_version_id=r.version_id WHERE m.id=ANY(%s::uuid[])""",
+            (list(ids.values()),),
+        ).fetchone()
+    with company("ci_search") as c:
+        for reader, want in ((wide, ids.keys()), (host, {"recent", "older"}), (stranger, ())):
+            rows = conversations.find(c, reader, EMBEDDER, "", "fireflies", 50)["results"]
+            assert {r["communication_id"] for r in rows} & set(ids.values()) == {
+                ids[name] for name in want
+            }

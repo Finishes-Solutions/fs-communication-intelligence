@@ -143,6 +143,14 @@ The first import covers the 30 days before activation. To go further back, run `
 
 Matthew requested 60 days on 2026-12-21, back to 2026-10-23 02:12 UTC.
 
+### Older Fireflies meetings
+
+`ci conversations fireflies archive --days N --actor OPERATOR` imports Fireflies meetings from before the current history (31 to 1095 days, once; needs migration 0062 and a finished backfill). The `fireflies_backfill` timer reads 14 days at a time, for search only, and stops where the earlier import began (stream `archive`). The ordinary source rules decide who can read them.
+
+Only meetings the API key's account can open are found. A meeting whose host has no Fireflies seat is kept under `host:<address>`; ordinary imports still leave those out. A meeting that closes between listing and reading is skipped. Fireflies privacy settings do not change copies already imported here.
+
+Matthew requested this on 2026-12-23 for meetings back to February 2025. Migration 0061 briefly added a one-reader limit; 0062 removed it before any use.
+
 ### Dialpad departments
 
 A call or text through a department, office or call center line keeps that line's name in `details.department`, including a call that a person answered after it rang the department. Rows show it as "via" the department, the Dialpad page filters by it (shareable as `department=`), and `search_communications` takes `department` with the exact name. It is a display and search field only: it never grants access. Texts sent from a person's own number have none, even if that person belongs to a department. `ci conversations dialpad departments` fills it in for records stored before 2026-12-21. It reads the call list and text export again but no transcript, and makes no AI call.
