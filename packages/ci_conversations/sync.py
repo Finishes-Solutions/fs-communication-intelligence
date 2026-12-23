@@ -10,13 +10,14 @@ from collections.abc import Iterable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 
 from ci_cli import backends
 from ci_conversations import files, providers
 from ci_conversations.pipeline import Item, MeetingBackends, history_start, ingest, source
-from ci_core.azure_auth import default_credential
+from ci_core.azure_auth import CachedCredential, default_credential
 from ci_core.db import Connection, connect, required
 from ci_core.operator import audit
 from ci_core.runtime import active_config
@@ -153,6 +154,20 @@ def backfill_pending(conn: Connection, provider: str, account: str) -> bool:
     return not needed <= done
 
 
+def _only_roster_gaps(conn: Connection, cid: Any, stream: str) -> dict[str, int]:
+    """The gap to record when Graph's refusal of some chats' member lists is all that
+    is left of a one-time import. Those chats stay withheld; everything else was read,
+    and asking again gives the same answer. Empty while anything is worth a retry."""
+    left = conn.execute(
+        """SELECT count(*) AS n,
+          count(*) FILTER (WHERE coalesce(failure_code,'') NOT LIKE 'roster_%%') AS retry
+        FROM conversation_partitions WHERE connection_id=%s AND stream=%s
+          AND NOT details_ready""",
+        (cid, stream),
+    ).fetchone()
+    return {"roster_gaps": left["n"]} if left and left["n"] and not left["retry"] else {}
+
+
 def _backfill(conn: Connection, s: Settings, provider: str, account: str) -> dict[str, int]:
     """Import [history_since, activation - 30 days) for search only. Safe to restart."""
     src = source(conn, provider, account)
@@ -182,27 +197,10 @@ def _backfill(conn: Connection, s: Settings, provider: str, account: str) -> dic
         try:
             return batch(conn, backend, provider, account, found, "backfill", requested)
         except RuntimeError:
-            left = conn.execute(
-                """SELECT count(*) AS n,
-                  count(*) FILTER (WHERE failure_code NOT LIKE 'roster_%%') AS retry
-                FROM conversation_partitions WHERE connection_id=%s AND stream='backfill'
-                  AND NOT details_ready""",
-                (cid,),
-            ).fetchone()
-            if not left or not left["n"] or left["retry"]:
+            gaps = _only_roster_gaps(conn, cid, "backfill")
+            if not gaps:
                 raise
-            # Graph refuses these chats' member lists, so their messages stay withheld.
-            # Everything else was read: a one-time import ends here with the gap recorded.
-            return batch(
-                conn,
-                backend,
-                provider,
-                account,
-                [],
-                "backfill",
-                requested,
-                notes={"roster_gaps": left["n"]},
-            )
+            return batch(conn, backend, provider, account, [], "backfill", requested, notes=gaps)
     counts: Counter[str] = Counter()
     if marks.get("backfill-sms", since) < end:
         from ci_conversations.sms import recent
@@ -275,7 +273,8 @@ def read(
                 )
                 conn.commit()
 
-            with ManagedIdentityCredential(client_id=s.teams_client_id) as credential:
+            with ManagedIdentityCredential(client_id=s.teams_client_id) as identity:
+                credential = CachedCredential(identity)  # asked before every page
                 scope = "https://graph.microsoft.com/.default"
                 yield from providers.teams(
                     http,
@@ -381,7 +380,8 @@ def teams_history_pending(conn: Connection, account: str) -> bool:
 
 
 def history_pending(conn: Connection, provider: str, account: str, stream: str = "history") -> bool:
-    """The timer stops after the frozen interval succeeds. Pausing never resets it."""
+    """The timer stops after the frozen interval succeeds. Pausing never resets it.
+    A chat whose member list Graph refuses never succeeds, so it does not count."""
     return (
         conn.execute(
             """SELECT 1 FROM conversation_sources a
@@ -390,7 +390,8 @@ def history_pending(conn: Connection, provider: str, account: str, stream: str =
         WHERE c.provider=%s AND c.account_ref=%s AND a.enabled AND c.enabled
           AND a.dataset=ci.active_dataset() AND (EXISTS (
             SELECT FROM conversation_partitions p WHERE p.connection_id=a.connection_id
-            AND p.stream=%s AND NOT p.details_ready) OR NOT EXISTS (
+            AND p.stream=%s AND NOT p.details_ready
+            AND coalesce(p.failure_code,'') NOT LIKE 'roster_%%') OR NOT EXISTS (
             SELECT FROM conversation_watermarks w WHERE w.connection_id=a.connection_id
             AND w.stream=%s AND w.through_at>=a.activated_at))""",
             (provider, account, stream, stream),
@@ -451,7 +452,8 @@ def sync(
                     from azure.identity import ManagedIdentityCredential
 
                     s.require("teams_client_id")
-                    with ManagedIdentityCredential(client_id=s.teams_client_id) as credential:
+                    with ManagedIdentityCredential(client_id=s.teams_client_id) as identity:
+                        credential = CachedCredential(identity)
                         return files.capture(
                             conn,
                             store,
@@ -609,17 +611,23 @@ def sync(
         if start >= end:
             return {}
         conn.commit()
-        return batch(
-            conn,
+        used: Backends | MeetingBackends = (
             (meeting_backends(s) if stream == "history" else live_meeting_backends(s))
             if provider == "fireflies"
-            else backends.processing_backends(s),
-            provider,
-            account,
-            read(s, provider, start, end, conn, stream),
-            stream,
-            end,
+            else backends.processing_backends(s)
         )
+        try:
+            found = read(s, provider, start, end, conn, stream)
+            return batch(conn, used, provider, account, found, stream, end)
+        except RuntimeError:
+            gaps = (
+                _only_roster_gaps(conn, src["connection_id"], stream)
+                if provider == "teams" and stream == "history"
+                else {}
+            )
+            if not gaps:
+                raise
+            return batch(conn, used, provider, account, [], stream, end, notes=gaps)
 
 
 def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

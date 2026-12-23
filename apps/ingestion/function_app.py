@@ -12,8 +12,10 @@ import logging
 import azure.functions as func
 
 from ci_cli.scheduled import run_processing, scheduler_tick
+from ci_core.logs import quiet
 from ci_core.settings import load_settings
 
+quiet()
 app = func.FunctionApp()
 
 

@@ -1186,6 +1186,65 @@ def test_overview_counts_recent_records_once_by_event_time(company: Any) -> None
         c.rollback()
 
 
+def test_history_ends_when_only_refused_member_lists_are_left(
+    company: Any, monkeypatch: Any
+) -> None:
+    from types import SimpleNamespace
+
+    from ci_conversations import sync as module
+    from ci_conversations.pipeline import source
+
+    account = "refused-company"
+    with company("ci_operator") as c:
+        activate(c, "teams", account, "operator", NOW)
+    codes: dict[str, str | None] = {}
+    reads = []
+
+    def pages(s: Any, provider: str, start: Any, until: Any, conn: Any, stream: str) -> Any:
+        reads.append((start, until))
+        cid = source(conn, provider, account)["connection_id"]
+        yield replace(SAMPLE, native_id="refused-1", occurred=NOW - timedelta(days=3))
+        for path, code in codes.items():
+            conn.execute(
+                """INSERT INTO conversation_partitions
+                (connection_id,stream,partition_key,failure_code,details_ready)
+                VALUES(%s,%s,%s,%s,%s) ON CONFLICT (connection_id,stream,partition_key)
+                DO UPDATE SET failure_code=excluded.failure_code,
+                  details_ready=excluded.details_ready""",
+                (cid, stream, path, code, code is None),
+            )
+        conn.commit()
+        raise RuntimeError("1 Teams partitions incomplete")
+
+    monkeypatch.setattr(module, "read", pages)
+    monkeypatch.setattr(module, "connect", lambda role: company(role))
+    monkeypatch.setattr("ci_conversations.sync.backends.processing_backends", lambda s: BACK)
+    settings: Any = SimpleNamespace(
+        processing_enabled=True,
+        capture_enabled=True,
+        graph_tenant_id=account,
+        dialpad_account_ref=None,
+        fireflies_account_ref="none",
+    )
+
+    def pending() -> bool:
+        with company("ci_ingest") as c:
+            return module.teams_history_pending(c, account)
+
+    # A temporary failure beside the refusal: everything is tried again.
+    codes.update({"users/a": None, "users/b": "roster_403", "users/c": "503"})
+    with pytest.raises(RuntimeError):
+        module.sync(settings, "teams", "history")
+    assert pending()
+    codes["users/c"] = None
+    assert module.sync(settings, "teams", "history") == {"roster_gaps": 1}
+    assert not pending()
+    assert reads == [(NOW - timedelta(days=30), NOW)] * 2
+    # The live feed keeps failing loudly: only the one-time import may end with a gap.
+    with pytest.raises(RuntimeError):
+        module.sync(settings, "teams", "reconcile")
+
+
 def test_backfill_extends_history_once_for_search_only(company: Any, monkeypatch: Any) -> None:
     from types import SimpleNamespace
 
