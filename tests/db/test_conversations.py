@@ -1394,3 +1394,153 @@ def test_departments_label_stored_records_and_filter_by_access(
         rows = conversations.find(c, who, EMBEDDER, department="marketing")["results"]
         assert len(rows) == 2 and all(r["details"]["department"] == "Marketing" for r in rows)
         assert not conversations.find(c, stranger, EMBEDDER, department="Marketing")["results"]
+
+
+def test_private_meeting_archive_opens_for_one_reader_only(company: Any, monkeypatch: Any) -> None:
+    from types import SimpleNamespace
+
+    from ci_conversations import sync as module
+    from ci_fireflies.api import FirefliesUser, TranscriptNotFound
+    from ci_fireflies.fixture import FixtureFirefliesClient
+    from ci_retrieval import shared, sources
+
+    account = "archive-company"
+    seat = "archive-owner@example.org"
+    chosen = Principal(str(uuid4()), "archive-reader@example.org", (READER_SCOPED,))
+    # Holds every Fireflies meeting, hosted the old ones, and signs in with the chosen address.
+    others = [
+        Principal(str(uuid4()), "wide@example.org", (READER_ALL, READER_SCOPED)),
+        Principal(str(uuid4()), seat, (READER_SCOPED,)),
+        Principal(str(uuid4()), "archive-reader@example.org", (READER_SCOPED,)),
+    ]
+
+    def meeting(name: str, days: int, host: str = seat) -> dict[str, Any]:
+        return {
+            "id": name,
+            "title": f"Archive {name}",
+            "date": (NOW - timedelta(days=days)).timestamp() * 1000,
+            "duration": 20,
+            "organizer_email": host,
+            "host_email": None,
+            "participants": [host],
+            "meeting_attendees": [{"displayName": None, "email": host, "name": None}],
+            "speakers": [],
+            "sentences": [
+                {
+                    "index": 0,
+                    "speaker_id": 0,
+                    "speaker_name": "Host",
+                    "text": f"Culvert review {name}",
+                    "start_time": 0,
+                    "end_time": 4,
+                }
+            ],
+            "summary": {},
+        }
+
+    found = [
+        meeting("recent", 3),
+        meeting("older", 45),
+        meeting("departed", 200, "gone@example.net"),
+        meeting("closed", 210),
+        meeting("ancient", 500),
+    ]
+    client = FixtureFirefliesClient(
+        [FirefliesUser("seat", seat, "Host", False)],
+        {m["id"]: m for m in found},
+        {"closed": TranscriptNotFound("not_found")},
+    )
+    from ci_conversations.pipeline import MeetingBackends
+    from ci_conversations.providers import meetings
+
+    settings: Any = SimpleNamespace(fireflies_account_ref=account)
+    backend = MeetingBackends(FakeScreener(), None, EMBEDDER)
+    monkeypatch.setattr("ci_cli.backends.fireflies_client", lambda _s: client)
+    monkeypatch.setattr(module, "meeting_backends", lambda _s: backend)
+    with company("ci_operator") as c:
+        activate(c, "fireflies", account, "operator", NOW)
+        for bad in (30, 1096):
+            with pytest.raises(ValueError, match="1095"):
+                module.request_archive(c, account, "operator", bad, chosen.oid, NOW)
+        with pytest.raises(ValueError, match="no source rules"):
+            module.request_archive(c, account, "operator", 400, chosen.oid, NOW)
+        for reader in (chosen, *others):
+            save(c, ADMIN, policy(reader, {"source": "fireflies", "mode": "all"}))
+        since = module.request_archive(c, account, "operator", 400, chosen.oid, NOW)
+        assert since == NOW - timedelta(days=400)
+        with pytest.raises(ValueError, match="already requested"):
+            module.request_archive(c, account, "operator", 500, chosen.oid, NOW)
+        assert c.execute("SELECT 1 FROM audit_events WHERE action='private_archive'").fetchone()
+    with company("ci_ingest") as c:
+        module.batch(
+            c,
+            backend,
+            "fireflies",
+            account,
+            meetings(client, NOW - timedelta(days=30), NOW),
+            "history",
+            NOW,
+        )
+        assert module.backfill_pending(c, "fireflies", account)
+        assert module._backfill(c, settings, "fireflies", account) == {"search_only": 2}
+        assert not module.backfill_pending(c, "fireflies", account)
+        assert module._backfill(c, settings, "fireflies", account) == {}
+        ids = {
+            r["native_id"]: str(r["id"])
+            for r in c.execute(
+                "SELECT native_id,id FROM communications WHERE native_id=ANY(%s)",
+                (list(client.transcripts),),
+            ).fetchall()
+        }
+        assert ids.keys() == {"recent", "older", "departed"}
+    old = {ids["older"], ids["departed"]}
+
+    def seen(c: Any, reader: Principal) -> set[str]:
+        """Everything each read path returns for this account's meetings."""
+        out = {
+            r["communication_id"]
+            for q in ("", "culvert review")
+            for r in conversations.find(c, reader, EMBEDDER, q, "fireflies", 50)["results"]
+        }
+        out |= {str(r["communication_id"]) for r in sources.records(c, reader, "fireflies")}
+        for ident in ids.values():
+            hit = conversations.find(c, reader, EMBEDDER, communication_id=ident)["results"]
+            assert bool(hit) == (ident in out)
+        for section in ("knowledge", "reports"):
+            shown = shared.collection(c, reader, section, "fireflies", 3650, "", 0, 100)
+            assert ("Archive older" in str(shown)) == (
+                section == "knowledge" and ids["older"] in out
+            )
+        for ident in ids.values():
+            opened = conversations.meeting(c, reader, ident)["results"]
+            named = conversations.activity_items(c, reader, [ident])
+            assert bool(opened) == bool(named) == (ident in out)
+        assert ("Archive older" in str(sources.names(c, reader, "fireflies", query="Archive"))) == (
+            ids["older"] in out
+        )
+        return out & set(ids.values())
+
+    with company("ci_search") as c:
+        assert seen(c, chosen) == set(ids.values())
+        for reader in others:
+            assert seen(c, reader) == {ids["recent"]}
+    with company("ci_operator") as c:
+        save(c, ADMIN, policy(chosen, {"source": "teams", "mode": "all"}, revision=1))
+    with company("ci_search") as c:
+        assert not old & seen(c, chosen)  # the archive grants nothing by itself
+
+
+def test_every_conversation_read_applies_the_shared_access_check() -> None:
+    """A query on published_conversations without the check would open a private archive."""
+    import inspect
+    import re
+
+    from ci_retrieval import shared, sources
+
+    for module, live_only in ((conversations, {"signals"}), (shared, set()), (sources, set())):
+        text = inspect.getsource(module)
+        blocks = re.split(r"(?m)^(?=def |_[A-Z]+ = )", text)
+        for block in blocks:
+            if re.search(r"(FROM|JOIN) published_conversations", block):
+                name = re.match(r"(?:def )?(\w+)", block)
+                assert "_ALLOWED" in block or (name and name[1] in live_only), name

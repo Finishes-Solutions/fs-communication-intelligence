@@ -18,7 +18,7 @@ import jwt
 
 from ci_conversations.pipeline import Item, Line
 from ci_fireflies.analytics import measurements
-from ci_fireflies.api import FirefliesClient, FirefliesUser
+from ci_fireflies.api import FirefliesClient, FirefliesUser, TranscriptNotFound
 from ci_fireflies.capture import listed_addresses, notes, occurred_at, segments
 from ci_processing.redaction import mask_credentials
 
@@ -535,7 +535,11 @@ def meeting_event(body: bytes, signature: str, secret: str) -> str | None:
     return str(data["meeting_id"])
 
 
-def meeting_item(meeting: Row, users: dict[str, FirefliesUser]) -> Item | None:
+def meeting_item(
+    meeting: Row, users: dict[str, FirefliesUser], *, outside_hosts: bool = False
+) -> Item | None:
+    """``outside_hosts``: keep a meeting whose host has no Fireflies seat (someone who
+    left, or another company), under a container of its own. For a private archive only."""
     start = occurred_at(meeting)
     owner = next(
         (
@@ -545,6 +549,9 @@ def meeting_item(meeting: Row, users: dict[str, FirefliesUser]) -> Item | None:
         ),
         None,
     )
+    host = (meeting.get("organizer_email") or meeting.get("host_email") or "").strip().lower()
+    if not owner and outside_hosts and host:
+        owner = FirefliesUser("host:" + host, host, None, False)
     if not owner:
         return None
     attendees = meeting.get("meeting_attendees") or []
@@ -581,11 +588,19 @@ def meeting_item(meeting: Row, users: dict[str, FirefliesUser]) -> Item | None:
     )
 
 
-def meetings(client: FirefliesClient, since: datetime, until: datetime) -> Iterator[Item]:
+def meetings(
+    client: FirefliesClient, since: datetime, until: datetime, *, archive: bool = False
+) -> Iterator[Item]:
     users = {u.email: u for u in client.list_users()}
     if not users:
         raise ValueError("No visible Fireflies users")
     for listed in client.list_transcripts(since=since, until=until):
-        item = meeting_item(client.get_transcript(listed["id"]), users)
+        try:
+            transcript = client.get_transcript(listed["id"])
+        except TranscriptNotFound:
+            if not archive:
+                raise
+            continue  # made private or deleted since it was listed: asking again cannot help
+        item = meeting_item(transcript, users, outside_hosts=archive)
         if item and since <= item.occurred < until:
             yield item

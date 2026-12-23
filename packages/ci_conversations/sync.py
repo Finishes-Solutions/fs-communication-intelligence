@@ -26,6 +26,7 @@ from ci_email.process import Backends, record_usage
 from ci_processing.usage import Meter
 
 PROVIDERS = ("teams", "dialpad", "fireflies")
+ARCHIVE = "backfill-private"  # older meetings only one account may read (migration 0061)
 
 
 def meeting_backends(s: Settings) -> MeetingBackends:
@@ -135,6 +136,56 @@ def request_backfill(
     return since
 
 
+def request_archive(
+    conn: Connection, account: str, actor: str, days: int, reader: str, now: datetime
+) -> datetime:
+    """Import Fireflies meetings from before the current history, readable by one account.
+
+    The start of the current history becomes the boundary: everything older is private to
+    ``reader`` (Entra object id). Set in one statement with the longer history, so no older
+    meeting can be stored before the limit applies. Once only."""
+    if not 31 <= days <= 1095:
+        raise ValueError("Choose 31 to 1095 days")
+    src = source(conn, "fireflies", account)
+    if src["private_before"]:
+        raise ValueError("A private archive was already requested")
+    if backfill_pending(conn, "fireflies", account):
+        raise ValueError("Wait for the current backfill to finish")
+    if not conn.execute(
+        "SELECT 1 FROM reader_policies WHERE policy_key=%s", ("person:" + reader,)
+    ).fetchone():
+        raise ValueError("The reader has no source rules")
+    boundary, since = history_start(src), now - timedelta(days=days)
+    if since >= boundary:
+        raise ValueError("The current history already covers this period")
+    conn.execute(
+        """UPDATE conversation_sources SET history_since=%s,backfill_requested_at=%s,
+        private_before=%s,private_to=%s WHERE connection_id=%s""",
+        (since, now, boundary, reader, src["connection_id"]),
+    )
+    audit(
+        conn,
+        actor,
+        "private_archive",
+        "source_connection",
+        str(src["connection_id"]),
+        {"provider": "fireflies", "dataset": src["dataset"], "days": days, "reader": reader},
+    )
+    return since
+
+
+def _archive_from(conn: Connection, src: dict[str, Any]) -> datetime | None:
+    """Where the private archive import continues, or None when there is nothing to read."""
+    if not src.get("private_before"):
+        return None
+    row = conn.execute(
+        "SELECT through_at FROM conversation_watermarks WHERE connection_id=%s AND stream=%s",
+        (src["connection_id"], ARCHIVE),
+    ).fetchone()
+    start: datetime = row["through_at"] if row else src["history_since"]
+    return start if start < src["private_before"] else None
+
+
 def backfill_pending(conn: Connection, provider: str, account: str) -> bool:
     """True until every part of the requested earlier period has been read once."""
     try:
@@ -143,6 +194,8 @@ def backfill_pending(conn: Connection, provider: str, account: str) -> bool:
         return False
     if not src.get("backfill_requested_at"):  # also absent before migration 0056
         return False
+    if src.get("private_before"):  # requested only once the ordinary backfill was complete
+        return _archive_from(conn, src) is not None
     done = {
         r["stream"]
         for r in conn.execute(
@@ -182,6 +235,18 @@ def _backfill(conn: Connection, s: Settings, provider: str, account: str) -> dic
         ).fetchall()
     }
     conn.commit()
+    if provider == "fireflies" and src.get("private_before"):
+        found_counts: Counter[str] = Counter()
+        at, stop = _archive_from(conn, src), time.monotonic() + 15 * 60
+        conn.commit()
+        while at and at < src["private_before"] and time.monotonic() < stop:
+            until = min(src["private_before"], at + timedelta(days=14))
+            page = read(s, provider, at, until, conn, ARCHIVE)
+            found_counts.update(
+                batch(conn, meeting_backends(s), provider, account, page, ARCHIVE, until)
+            )
+            at = until
+        return dict(found_counts)
     if provider == "fireflies":
         page = read(s, provider, since, end, conn, "backfill")
         return batch(conn, meeting_backends(s), provider, account, page, "backfill", end)
@@ -239,7 +304,9 @@ def read(
 ) -> Iterable[Item]:
     with httpx.Client(timeout=45) as http:
         if provider == "fireflies":
-            yield from providers.meetings(backends.fireflies_client(s), since, until)
+            yield from providers.meetings(
+                backends.fireflies_client(s), since, until, archive=stream == ARCHIVE
+            )
         elif provider == "teams":
             from azure.identity import ManagedIdentityCredential
 
@@ -323,7 +390,7 @@ def batch(
     src = source(conn, provider, account)
     counts: Counter[str] = Counter(notes)
     for item in items:
-        if stream in {"history", "sms", "backfill", "backfill-sms"}:
+        if stream in {"history", "sms", "backfill", "backfill-sms", ARCHIVE}:
             item = replace(item, historical=True)
         if not item.lines and not item.notes:
             counts["missing_text"] += 1
@@ -640,6 +707,7 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
             "disable",
             "history",
             "backfill",
+            "archive",
             "live",
             "sms",
             "sms-reconcile",
@@ -651,6 +719,7 @@ def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None
     parser.add_argument("--file", type=Path)
     parser.add_argument("--actor")
     parser.add_argument("--days", type=int, help="backfill: days before now, search only, once")
+    parser.add_argument("--reader", help="archive: Entra object id of the only reader")
     parser.add_argument("--confirm-production", action="store_true")
 
 
@@ -697,6 +766,14 @@ def run(args: argparse.Namespace) -> None:
             return
         if active_config(conn).mode == "production" and not args.confirm_production:
             raise ValueError("Use --confirm-production for production")
+        if args.operation == "archive":
+            if args.provider != "fireflies" or not args.actor or not args.reader:
+                raise ValueError("Use fireflies with --actor, --reader and --days")
+            since = request_archive(
+                conn, account, args.actor, args.days or 0, args.reader, datetime.now(UTC)
+            )
+            print(f"fireflies archive: requested from {since:%Y-%m-%d %H:%M} UTC")
+            return
         if args.operation == "backfill":
             if not args.actor:
                 raise ValueError("Specify --actor")
