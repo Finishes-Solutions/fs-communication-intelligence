@@ -1483,6 +1483,7 @@ VIEWER_CALLS = {
     ("POST", "/api/photos"),  # staff profile photos for addresses already on the page
     ("GET", "/api/conversations"),
     ("POST", "/api/conversations/summary"),  # read-only summary of an authorized published call
+    ("GET", "/api/me"),
     ("GET", "/api/overview"),
     ("GET", "/api/labels"),
     ("GET", "/api/connections"),
@@ -1531,6 +1532,81 @@ def test_console_viewers_read_and_change_nothing(client: TestClient) -> None:
     assert opened == VIEWER_CALLS
     assert ("PUT", "/api/schedule") in refused and ("POST", "/api/runs/capture") in refused
     assert ("PUT", "/api/feedback/{id}") in refused and ("GET", "/api/review/next") in refused
+
+
+def test_pages_are_chosen_per_person(client: TestClient) -> None:
+    """A viewer opens only the pages an admin left on; their reading right for
+    communications is unchanged, and an admin is never narrowed."""
+    oid = "5b1d7f0e-1111-4222-8333-aaaabbbbcccc"
+    viewer = auth(oid=oid.upper(), roles=[READER_ALL, VIEWER_ROLE])
+    shared = "/api/conversations?view=shared&source=all&days=30&section="
+    calls = {
+        "/api/files": "files",
+        "/api/files/folders?group_by=project": "files",
+        shared + "files": "files",
+        "/api/actionable": "actionable",
+        shared + "actionable": "actionable",
+        "/api/risks": "risks",
+        shared + "risks": "risks",
+        "/api/conversations?source=risks": "risks",
+        "/api/knowledge": "knowledge",
+        "/api/knowledge/graph": "knowledge",
+        "/api/knowledge/00000000-0000-0000-0000-000000000000": "knowledge",
+        shared + "knowledge": "knowledge",
+        shared + "reports": "reports",
+        "/api/overview": "overview",
+        "/api/connections": "connections",
+    }
+
+    def refused() -> set[str]:
+        return {c for c in calls if client.get(c, headers=viewer).status_code == 403}
+
+    def choose(pages: Any, who: str = oid) -> Any:
+        return client.post("/api/console-pages", headers=auth(), json={"oid": who, "pages": pages})
+
+    assert refused() == set()  # nothing chosen yet: every read-only page, as before
+    before = client.get("/api/messages?since_days=0", headers=viewer).json()
+    assert before["results"]
+
+    assert choose(["files"]).json()["people"] == {oid: ["files"]}
+    assert client.get("/api/me", headers=viewer).json() == {"pages": ["files"]}
+    assert refused() == {c for c, page in calls.items() if page != "files"}
+    for path in ("/api/reports/preview", "/api/reports/export"):
+        assert client.post(path, headers=viewer, json={}).status_code == 403
+    # Communications, search and opening one email stay.
+    assert client.get("/api/messages?since_days=0", headers=viewer).json() == before
+    email = before["results"][0]["communication_id"]
+    assert client.get(f"/api/messages/{email}", headers=viewer).status_code == 200
+    assert client.get("/api/conversations?source=email", headers=viewer).status_code == 200
+
+    # A limited reader with App entry follows the same choice.
+    scoped = auth(oid=oid, roles=["Communications.Reader.Scoped"])
+    assert client.get(shared + "knowledge", headers=scoped).status_code == 403
+    assert client.get(shared + "files", headers=scoped).status_code == 200
+    # Other people and admins (even one with a saved choice) are not affected.
+    other = auth(oid="viewer-oid", roles=[READER_ALL, VIEWER_ROLE])
+    assert client.get("/api/knowledge", headers=other).status_code == 200
+    admin = auth(oid=oid)
+    assert client.get("/api/knowledge", headers=admin).status_code == 200
+    assert "knowledge" in client.get("/api/me", headers=admin).json()["pages"]
+
+    # The Overview counts with the reports section; Email processing reads its data too.
+    choose(["overview"])
+    assert client.get(shared + "reports", headers=viewer).status_code == 200
+    assert client.post("/api/reports/preview", headers=viewer, json={}).status_code == 403
+    choose(["pipeline"])
+    assert client.get("/api/overview", headers=viewer).status_code == 200
+
+    choose([])
+    assert refused() == set(calls)
+    assert choose(["costs"]).status_code == 400 and choose("files").status_code == 400
+    assert choose(["files"], "someone").status_code == 400
+    assert refused() == set(calls)  # a refused change changes nothing
+    # A viewer cannot read or change the choices, their own included.
+    for call in (client.get, client.post):
+        assert call("/api/console-pages", headers=viewer).status_code == 403
+    assert choose(None).json()["people"] == {}
+    assert refused() == set()
 
 
 def test_console_viewers_see_the_same_mail_as_admins(client: TestClient) -> None:

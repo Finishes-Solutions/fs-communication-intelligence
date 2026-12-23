@@ -64,6 +64,8 @@ Group rules combine. A personal policy replaces inherited and legacy rights, inc
 
 ### Access overview, MCP and Activity
 
+**Console pages** (under **Manage**) chooses which pages a viewer or an App entry reader has besides communications and Search. See `docs/DEPLOY_AZURE.md` "Pages per person".
+
 On **People & access → People**, search by name, email, group or mailbox. Filter by role, source, inherited permissions or MCP limits. **Manage** shows the saved rules, group inheritance, role restrictions, exceptions and tool limits for that person. Connect to Microsoft Entra to verify direct role assignments. The directory flags unverified roles when disconnected. **Groups** opens reader or MCP groups. Use the member checkboxes to make changes, then review the complete policy before saving.
 
 Under **MCP limits** choose a reader or group, add data rules and check the allowed tools. A conversation rule accepts the communication ID copied from the reader. Each tool requires both a matching MCP grant and reader access to that item. Tools from one group do not unlock the data from a different group. A personal MCP policy overrides MCP group grants. A reader with no separate MCP policy history keeps existing permissions. Removing the last managed MCP group or saving an empty MCP policy blocks MCP. Grant original downloads, signed-in links, temporary links and email export independently. Treat temporary links as bearer credentials. The server checks scope and current access again when the link is used.
