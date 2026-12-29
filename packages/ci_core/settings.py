@@ -211,7 +211,8 @@ class Settings(BaseSettings):
     mcp_broker_client_id: str | None = None
     mcp_broker_client_secret: SecretStr | None = None
     # More allowed return addresses (comma-separated https URLs; one ending in "/" is a
-    # prefix), for a platform whose callback isn't in broker.ALLOWED_REDIRECTS.
+    # prefix), for a platform whose callback isn't in broker.ALLOWED_REDIRECTS. Outside
+    # production also an exact http://localhost:<port>/<path>, to test on one's own computer.
     mcp_broker_extra_redirects: str = ""
 
     # Cost page: Azure Cost Management for this resource group (the admin

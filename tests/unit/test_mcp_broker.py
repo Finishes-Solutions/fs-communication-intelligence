@@ -10,6 +10,7 @@ production code path, including the MCP SDK's OAuth handlers.
 
 import base64
 import hashlib
+import json
 import secrets
 import time
 from collections.abc import Iterator
@@ -25,7 +26,7 @@ from starlette.testclient import TestClient
 
 from ci_core.settings import Settings
 from ci_processing.embedding import FakeEmbedder
-from ci_retrieval.broker import Sealer
+from ci_retrieval.broker import EntraBroker, Sealer
 from ci_retrieval.entra import EntraTokenVerifier
 from ci_retrieval.identity import READER_ALL
 from ci_retrieval.mcp_server import build_http_app
@@ -571,3 +572,104 @@ def test_return_addresses_with_path_tricks_are_refused(redirect: str) -> None:
     )
     assert broker.platform("https://chatgpt.com/connector/oauth/abc123") == "ChatGPT"
     assert broker.platform(redirect) is None
+
+
+LOCAL = "http://localhost:3000/api/mcp/oauth/callback"
+
+
+def broker_with(*extra: str, allow_localhost: bool = True) -> EntraBroker:
+    return EntraBroker(
+        base_url=BASE,
+        tenant_id=TENANT,
+        client_id=BROKER_ID,
+        client_secret=BROKER_SECRET,
+        verifier=EntraTokenVerifier(TENANT, API_ID, API_URI, keys=StaticKeys()),
+        extra_redirects=extra,
+        allow_localhost=allow_localhost,
+    )
+
+
+def test_localhost_is_one_exact_address_and_never_in_production() -> None:
+    broker = broker_with(LOCAL)
+    assert broker.platform(LOCAL) == "localhost"
+    for other in (
+        "http://localhost:3001/api/mcp/oauth/callback",
+        "http://localhost/api/mcp/oauth/callback",
+        LOCAL + "/x",
+        LOCAL + "?next=1",
+        "http://127.0.0.1:3000/api/mcp/oauth/callback",
+        "http://localhost.evil.example:3000/api/mcp/oauth/callback",
+        "http://localhost:3000@evil.example/api/mcp/oauth/callback",
+    ):
+        assert broker.platform(other) is None, other
+    assert broker_with(LOCAL, allow_localhost=False).platform(LOCAL) is None
+    # Only a full localhost address counts: no prefix, no other plain-http host.
+    for bad in ("http://localhost:3000/", "http://amp.example:3000/api/mcp/oauth/callback"):
+        assert broker_with(bad).platform(bad) is None
+
+
+def test_localhost_sign_in_with_a_basic_header(entra: FakeEntra) -> None:
+    """The whole round trip a local AMP makes, with its address allowed in settings."""
+    app = build_http_app(
+        settings(mcp_broker_extra_redirects=f"https://amp.example/cb,{LOCAL}"),
+        FakeEmbedder(),
+        verifier=EntraTokenVerifier(TENANT, API_ID, API_URI, keys=StaticKeys()),
+        connector=lambda: pytest.fail("no database call expected"),
+        broker_http=httpx.AsyncClient(transport=httpx.MockTransport(entra.handler)),
+    )
+    with TestClient(app, base_url=BASE, follow_redirects=False) as c:
+        reg = register(c, LOCAL, token_endpoint_auth_method="client_secret_basic").json()  # noqa: S106
+        verifier, challenge = pkce()
+        start = c.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": reg["client_id"],
+                "redirect_uri": LOCAL,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "s",
+            },
+        )
+        page = c.get(start.headers["location"])
+        # The browser may follow the form straight through Microsoft to localhost.
+        policy = page.headers["content-security-policy"]
+        assert (
+            "form-action 'self' http://localhost:3000 https://login.microsoftonline.com" in policy
+        )
+        csrf = page.text.split('name=csrf value="')[1].split('"')[0]
+        sealed = query(start.headers["location"])["request"]
+        ms = query(
+            c.post("/oauth/consent", data={"request": sealed, "csrf": csrf}).headers["location"]
+        )
+        back = c.get(
+            "/oauth/callback",
+            params={"code": entra.issue_code(ms["code_challenge"]), "state": ms["state"]},
+        ).headers["location"]
+        assert back.startswith(LOCAL + "?")
+        basic = base64.b64encode(f"{reg['client_id']}:{reg['client_secret']}".encode()).decode()
+        tokens = c.post(
+            "/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": query(back)["code"],
+                "redirect_uri": LOCAL,
+                "code_verifier": verifier,
+            },
+            headers={"Authorization": f"Basic {basic}"},
+        )
+        assert tokens.status_code == 200, tokens.text
+        listed = c.post(
+            "/mcp",
+            headers={
+                "Authorization": f"Bearer {tokens.json()['access_token']}",
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": "2025-06-18",
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        body = listed.text
+        payload = json.loads(body[body.index("{") : body.rindex("}") + 1])
+        tools = payload["result"]["tools"]
+        assert len(tools) > 15
+        assert all(t["annotations"]["readOnlyHint"] is True for t in tools)
