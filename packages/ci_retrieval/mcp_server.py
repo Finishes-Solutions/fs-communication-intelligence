@@ -41,7 +41,7 @@ from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import BlobResourceContents, EmbeddedResource, TextContent
+from mcp.types import BlobResourceContents, EmbeddedResource, TextContent, ToolAnnotations
 from psycopg.errors import QueryCanceled
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -49,7 +49,7 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ci_core.db import Connection, pooled
-from ci_core.settings import Settings
+from ci_core.settings import DeploymentEnvironment, Settings
 from ci_processing.embedding import Embedder
 from ci_retrieval import (
     activity,
@@ -330,9 +330,10 @@ def build_server(
                 with active.set(limited):
                     return fn(*args, **kwargs)
 
-            return server.tool(description=description)(
-                _guarded(checked, record_requests=record_requests)
-            )
+            # No tool changes a record, so clients such as AMP need not treat them as writes.
+            return server.tool(
+                description=description, annotations=ToolAnnotations(read_only_hint=True)
+            )(_guarded(checked, record_requests=record_requests))
 
         return register
 
@@ -1420,6 +1421,7 @@ def build_http_app(
             extra_redirects=tuple(
                 u.strip() for u in settings.mcp_broker_extra_redirects.split(",") if u.strip()
             ),
+            allow_localhost=settings.deployment_environment is not DeploymentEnvironment.PRODUCTION,
             http=broker_http,
         )
         auth_options: dict[str, Any] = {"auth_server_provider": broker}

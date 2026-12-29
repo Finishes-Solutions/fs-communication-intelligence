@@ -87,6 +87,9 @@ ALLOWED_REDIRECTS: tuple[tuple[str, str, str], ...] = (
 )
 # Power Platform's regional consent hosts (<region>.consent.azure-apim.net) are
 # Microsoft's own and serve Copilot Studio's connector sign-ins outside "global".
+# A developer's own computer, for testing (http only because it never leaves that computer):
+# one exact address with its port, named in MCP_BROKER_EXTRA_REDIRECTS, never in production.
+_LOCALHOST = re.compile(r"^http://localhost:[0-9]{2,5}/[A-Za-z0-9/_-]*[A-Za-z0-9_-]$")
 _COPILOT_REGIONAL = re.compile(r"^[a-z0-9-]+\.consent\.azure-apim\.net$")
 
 
@@ -237,6 +240,7 @@ class EntraBroker:
         client_secret: str,
         verifier: EntraTokenVerifier,
         extra_redirects: tuple[str, ...] = (),
+        allow_localhost: bool = False,
         http: httpx.AsyncClient | None = None,
     ) -> None:
         self.base = base_url.rstrip("/")
@@ -249,12 +253,17 @@ class EntraBroker:
         self.entra_scope = f"{verifier.scope_uri} offline_access"
         self._seal = Sealer(client_secret)
         self._extra = tuple(u for u in extra_redirects if u.startswith("https://"))
+        self._local = frozenset(
+            u for u in extra_redirects if allow_localhost and _LOCALHOST.fullmatch(u)
+        )
         self._http = http
 
     # ----- return addresses ----------------------------------------------------
 
     def platform(self, uri: str) -> str | None:
         """The platform a return address belongs to, or None if it isn't allowed."""
+        if uri in self._local:
+            return "localhost"
         try:
             parts = urlsplit(uri)
             port = parts.port
@@ -376,6 +385,12 @@ class EntraBroker:
                 str(req["r"]), error="access_denied", state=req.get("st")
             )
             page = _consent_page(platform, str(sealed), csrf, cancel)
+            # When Microsoft already knows the person, the form's redirects run straight
+            # through to the platform, and browsers apply form-action to each of them.
+            back = urlsplit(str(req["r"]))
+            page.headers["Content-Security-Policy"] = _HEADERS["Content-Security-Policy"].replace(
+                "form-action 'self'", f"form-action 'self' {back.scheme}://{back.netloc}"
+            )
             page.set_cookie(
                 _COOKIE, csrf, max_age=600, secure=True, httponly=True, samesite="lax", path="/"
             )
