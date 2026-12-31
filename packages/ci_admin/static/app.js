@@ -228,6 +228,34 @@ function icon(name) {
   return svg;
 }
 
+// The loading animation ("Four Become One"): email, chat, call and meeting tiles swirl
+// together into the console's mark and part again. Motion is in app.css (.load); it
+// fades in after a moment, so a fast page shows nothing. Sizes: "page" and "panel" with
+// the text underneath, "inline" beside the text in a small space.
+const LOAD_TILES = [["mail", 14, 14], ["bubble", 58, 14], ["video", 58, 58], ["phone", 14, 58]];
+function loader(text = "Loading…", size = "panel") {
+  const inline = size === "inline";
+  // Two layers with the same motion: the tiles, which melt together, and their sharp icons.
+  const layer = draw => svg("g", { class: "load-turn" },
+    LOAD_TILES.map((t, i) => svg("g", { class: "load-tile t" + i }, draw(...t))));
+  const tiles = layer((name, x, y) => svg("rect", { x, y, width: 24, height: 24, rx: 6.5 }));
+  const icons = layer((name, x, y) => svg("g", { class: "load-icon", transform: `translate(${x + 5} ${y + 5}) scale(.5833)` },
+    ICONS[name].map(d => svg("path", { d }))));
+  const art = svg("svg", { class: "load-art", viewBox: "0 0 96 96", "aria-hidden": "true" }, inline ? tiles : [
+    svg("rect", { class: "load-ring", x: 25, y: 25, width: 46, height: 46, rx: 14 }),
+    svg("g", { filter: "url(#load-melt)" }, tiles), icons,
+    svg("g", { class: "load-mark" }, svg("rect", { x: 25.5, y: 25.5, width: 45, height: 45, rx: 12 }),
+      svg("g", { transform: "translate(33 33) scale(1.25)" }, ICONS.graph.map(d => svg("path", { d }))))]);
+  return h(inline ? "span" : "div", { class: "load " + size, role: "status" }, art, h("span", { class: "load-text" }, text));
+}
+// Lets neighbouring tiles melt into each other. One copy, used by every loader.
+function installLoadMelt() {
+  document.body.append(svg("svg", { class: "load-defs", width: 0, height: 0, "aria-hidden": "true" },
+    svg("filter", { id: "load-melt", x: "-20%", y: "-20%", width: "140%", height: "140%" },
+      svg("feGaussianBlur", { stdDeviation: 1.7 }),
+      svg("feColorMatrix", { values: "1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 9 -4" }))));
+}
+
 const main = () => document.getElementById("main");
 const pageParams = () => new URLSearchParams(location.search);
 // The page being shown. Navigating away aborts its pending reads, so a slow page
@@ -407,7 +435,7 @@ function loadMore(shown, more, load, add, onCount) {
   const btn = h("button", { class: "btn sm", type: "button" }, "Load more");
   const foot = h("div", { class: "load-more" }, btn, count);
   btn.addEventListener("click", async () => {
-    btn.disabled = true; btn.textContent = "Loading…";
+    btn.disabled = true; btn.replaceChildren(loader("Loading…", "inline"));
     try {
       const next = await load(shown);
       add(next.rows); shown += next.rows.length;
@@ -1139,7 +1167,7 @@ async function messagesPage() {
     since_days: h("select", {}, [["1", "Last day"], ["3", "Last 3 days"], ["7", "Last week"], ["30", "Last 30 days"], ["0", "Any time"]]
       .map(([v, t]) => h("option", { value: v, selected: v === (p.get("since_days") ?? "7") }, t))),
   };
-  const results = h("div", { class: "card" }, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Loading…"));
+  const results = h("div", { class: "card" }, loader());
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
     h("div", {}, h("div", { class: "empty" }, h("div", { class: "i-wrap" }, icon("mail")),
       h("div", { class: "empty-title" }, "Select a message"), h("div", { class: "small" }, "Its summary, labels, files and body appear here.")))));
@@ -1221,7 +1249,7 @@ async function filesPage() {
   };
   const views = h("div", { class: "seg files-views" }, FILE_VIEWS.map(([v, t]) =>
     h("button", { type: "button", class: v === view ? "on" : "", onclick: () => go(v, null) }, t)));
-  const out = h("div", {}, card({}, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Loading…")));
+  const out = h("div", {}, card({}, loader()));
   show(pageHead("Email file browser", "Attachments from the mail you may read. Folders come from the emails: their sender, mailbox, date, and the projects and legal entities the AI found named in them."),
     card({},
       h("form", { class: "toolbar", onsubmit: e => { e.preventDefault(); go(view, group, p.get("label")); } },
@@ -1291,7 +1319,7 @@ async function filesPage() {
 // `opts.openFile`: a file_id whose preview opens at once (the Files page).
 async function showMessage(id, holder, opts = {}) {
   startReading(holder.closest(".inbox"));
-  holder.replaceChildren(h("div", { class: "placeholder" }, h("div", {}, h("div", { class: "spinner" }), "Loading…")));
+  holder.replaceChildren(loader());
   try {
     const m = await api(`/api/messages/${encodeURIComponent(id)}`);
     holder.replaceChildren(messageView(id, m, { openFile: opts.openFile }));
@@ -1353,7 +1381,7 @@ async function actionablePage() {
     .map(([v, t]) => h("option", { value: v, selected: v === (p.get("hours") || "24") }, t)));
   const status = h("select", {}, [["open", "Open and in progress"], ["resolved", "Resolved"], ["all", "All"]]
     .map(([v, t]) => h("option", { value: v, selected: v === (p.get("status") || "open") }, t)));
-  const out = h("div", {}, h("div", { class: "card" }, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Loading…")));
+  const out = h("div", {}, h("div", { class: "card" }, loader()));
   show(pageHead("Email actions by person", "Review requests and project risks from email by recipient and resolution status.",
     h("a",{class:"btn",href:"/actionable"},icon("inbox"),"All action items"),
     isAdmin() ? h("a", { class: "btn", href: `/review?${new URLSearchParams({ source: "actionable", person: person.value })}` }, icon("review"), "Review these one by one") : null),
@@ -1899,7 +1927,10 @@ function elapsed(ms) {
 
 async function readCall(r, holder) {
   const url = "/api/conversations?id=" + encodeURIComponent(r.communication_id);
+  const wait = loader("Opening the call…");
+  holder.append(wait);
   const call = (await api(url+"&view=transcript")).results[0];
+  wait.remove();
   if (!call) return holder.replaceChildren(note("This transcript is no longer available."));
   const recap = h("section",{class:"ci-recap"});
   function showSummary(text,native) {
@@ -2060,7 +2091,7 @@ function meetingTranscript(data) {
   return {select,nodes:turns.length?[find.bar,body]:[emptyState("Transcript unavailable","The meeting may have notes only.","bubble")]};
 }
 async function readMeeting(r,holder) {
-  const wait=h("div",{class:"empty",role:"status"},"Opening meeting…");
+  const wait=loader("Opening the meeting…");
   holder.append(wait);
   const data=(await api("/api/conversations?"+new URLSearchParams({view:"meeting",id:r.communication_id}))).results[0];
   if(!data)return holder.replaceChildren(note("This meeting is no longer available to you."));
@@ -2430,7 +2461,7 @@ async function readThread(r,holder){
       const round=++turn, fresh=()=>round===turn&&ticket===generation&&result.isConnected;
       if(!fresh())return;
       const term=input.value.trim();queries[next]=term;clear.hidden=!term;
-      const stage=h("div",{}), state=h("div",{class:"ci-thread-count",role:"status"},"Loading…");
+      const stage=h("div",{}), state=h("div",{class:"ci-thread-count",role:"status"},loader());
       result.replaceChildren(stage);
       if(!files&&!term) {
         const anchor=holder.querySelector(".ci-details-head");
@@ -2482,7 +2513,7 @@ async function threadContext(r, holder) {
   const thread=h("div",{class:"ci-thread",role:"list"});
   const before=h("button",{class:"btn sm",type:"button",hidden:true},"Earlier messages");
   const after=h("button",{class:"btn sm",type:"button",hidden:true},"Later messages");
-  const state=h("div",{class:"ci-thread-count",role:"status"},"Loading conversation…");
+  const state=h("div",{class:"ci-thread-count",role:"status"},loader("Opening the conversation…"));
   holder.append(state,before,thread,after);
   let first,last;
   async function load(direction) {
@@ -2715,7 +2746,7 @@ async function conversationsPage() {
     }).catch(()=>{});
   }
   const feed = commFeed(source,q,{...(kind?{kind}:{}),...(room?{room}:{}),...(department?{department}:{}),...(id?{id}:{}),...(files?{files:"1"}:{})});
-  const rows = h("div",{class:"ci-rows"}), total = h("span",{"aria-live":"polite"},"Loading…");
+  const rows = h("div",{class:"ci-rows"},loader()), total = h("span",{"aria-live":"polite"});
   const viewer = h("div",{class:"ci-viewer"}), back = h("button",{class:"btn sm ci-back",type:"button"},"Back to results");
   const next = h("button",{type:"button",class:"btn ci-next",hidden:true},"Load more");
   const pane = h("section",{class:"ci-detail","aria-label":"Reading pane"},back,viewer);
@@ -2756,6 +2787,7 @@ async function conversationsPage() {
   async function load() {
     next.disabled = true;
     const page = await feed();
+    if (!shown) rows.replaceChildren();
     for (const r of page.results) {
       const button = h("button",{type:"button",class:"ci-row",onclick:()=>select(r,button,true,true)},commLine(r));
       rows.append(button); shown++;
@@ -2918,7 +2950,7 @@ async function peoplePage() {
     if(view==="overview") panel=accessDirectory(acc,inventory,limits,direct,risk,pages,choose);
     else if(view==="groups") panel=groupList();
     else if(view==="limits")panel=h("div",{},readerLimitsCard(limits),riskFieldsCard(risk,acc),directGrantsCard(direct));
-    else if(view==="profiles"){panel=h("div",{},"Loading…");peoplePanel().then(x=>panel.replaceChildren(x)).catch(()=>{panel.textContent="Could not load profiles.";});}
+    else if(view==="profiles"){panel=h("div",{},loader());peoplePanel().then(x=>panel.replaceChildren(x)).catch(()=>{panel.textContent="Could not load profiles.";});}
     else if(!acc)panel=card({title:"Connect to manage access"},connect());
     else if(view==="roles")panel=accessCard(acc,limits,id);
     else panel=permissionCard(acc,inventory,view==="mcp",id);
@@ -3015,7 +3047,7 @@ async function activityPage() {
     const next = tr.nextElementSibling;
     if (next && next.classList.contains("detail-row")) { next.remove(); return; }
     if (!e.emails) { toast("No individual records are available for this entry."); return; }
-    const cell = h("td", { colspan: columns.length }, h("span", { class: "muted small" }, "Loading…"));
+    const cell = h("td", { colspan: columns.length }, loader("Loading…", "inline"));
     tr.after(h("tr", { class: "detail-row" }, cell));
     try {
       const r = await api(`/api/activity/${e.id}`);
@@ -3156,7 +3188,7 @@ function filesBlock(id, m, open, compact=false) {
     const setUrl = u => { if (url) URL.revokeObjectURL(url); url = u; };
     async function preview() {
       if (!viewer.hidden && viewer.dataset.mode === "file") { viewer.hidden = true; return; }
-      viewer.dataset.mode = "file"; viewer.hidden = false; viewer.replaceChildren(h("p", { class: "muted" }, "Loading preview…"));
+      viewer.dataset.mode = "file"; viewer.hidden = false; viewer.replaceChildren(loader("Loading the preview…"));
       try {
         const p = await api(`/api/messages/${encodeURIComponent(id)}/files/${a.file_id}/preview`);
         const shown = await renderPreview(id, a, p, setUrl);
@@ -3248,7 +3280,7 @@ async function labPage() {
     f.body.dispatchEvent(new Event("input"));
   }
   async function pick() {
-    pickList.replaceChildren(h("p", { class: "muted small" }, "Searching…"));
+    pickList.replaceChildren(loader("Searching…", "inline"));
     const q = new URLSearchParams({ since_days: "0", limit: "15" });
     if (pickQuery.value.trim()) q.set("q", pickQuery.value.trim());
     const d = await api("/api/messages?" + q);
@@ -3265,7 +3297,7 @@ async function labPage() {
   async function run() {
     store.set("lab_person", person.value);
     runBtn.disabled = true;
-    out.replaceChildren(h("div", { class: "lab-empty" }, h("div", { class: "spinner" }), h("p", { class: "muted", style: "margin:0" }, "Screening and classifying…")));
+    out.replaceChildren(h("div", { class: "lab-empty" }, loader("Screening and classifying…")));
     try {
       let r, title, message = null;
       if (mode.value === "stored") {
@@ -3819,7 +3851,7 @@ async function reportsPage() {
     });
   }
   async function run() {
-    preview.replaceChildren(card({}, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Building the report…")));
+    preview.replaceChildren(card({}, loader("Building the report…")));
     try {
       const d = await post("/api/reports/preview", reportBody(spec));
       const chosen = new Set(d.columns.map(c => c.key));
@@ -3925,7 +3957,7 @@ async function reviewPage() {
   let done = false;
   const loading = text => {
     panel.hidden = true;
-    reader.replaceChildren(h("div", { class: "placeholder" }, h("div", {}, h("div", { class: "spinner" }), text)));
+    reader.replaceChildren(loader(text));
   };
   async function next() {
     let id = browseId;
@@ -4350,7 +4382,7 @@ async function knowledgeMapPage() {
   };
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
     emptyState("Click an entry", "Its facts, related entries and latest emails appear here. Double-click to center the map on it.", "layers")));
-  const stage = h("div", { class: "kmap-stage" }, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Building the map…"));
+  const stage = h("div", { class: "kmap-stage" }, loader("Building the map…"));
   const seg = (options, value, key) => h("div", { class: "seg" }, options.map(([v, t]) =>
     h("button", { type: "button", class: v === value ? "on" : "", onclick: () => go({ [key]: v }) }, t)));
   const kindChips = h("div", { class: "kmap-kinds" }, Object.keys(KIND_TEXT).map(k => {
@@ -4588,7 +4620,7 @@ async function knowledgePage() {
   const q = h("input", { placeholder: "Name, spelling or email address", value: p.get("q") || "" });
   const kind = h("select", {}, h("option", { value: "" }, "Any kind"),
     Object.entries(KIND_TEXT).map(([k, t]) => h("option", { value: k, selected: k === (p.get("kind") || "") }, t)));
-  const list = h("div", { class: "card" }, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Loading…"));
+  const list = h("div", { class: "card" }, loader());
   const detail = h("div", { class: "card reader" }, h("div", { class: "placeholder" },
     emptyState("Select an entry", "Its facts, related entries and latest emails appear here.", "layers")));
   const go = () => navigate("/knowledge?" + new URLSearchParams(Object.fromEntries(
@@ -4667,7 +4699,7 @@ function pickEntry({ title, text, query, kind, kinds, exclude, extra }) {
     let seq = 0;
     const search = async () => {
       const mine = ++seq;
-      results.replaceChildren(h("div", { class: "muted small" }, "Searching…"));
+      results.replaceChildren(loader("Searching…", "inline"));
       try {
         const d = await api("/api/knowledge?" + new URLSearchParams(Object.fromEntries(
           [["q", box.value.trim()], ["kind", kind || ""]].filter(([, v]) => v))));
@@ -4744,7 +4776,7 @@ function chooseKind(e) {
 
 async function showEntry(id, holder) {
   startReading(holder.closest(".inbox"));
-  holder.replaceChildren(h("div", { class: "placeholder" }, h("div", {}, h("div", { class: "spinner" }), "Loading…")));
+  holder.replaceChildren(loader());
   try {
     const d = await api(`/api/knowledge/${encodeURIComponent(id)}`);
     holder.replaceChildren(entryView(d, holder));
@@ -5204,7 +5236,7 @@ function openPalette() {
       const pages = NAV.filter(n => n && n[1].toLowerCase().includes(q.toLowerCase())).slice(0, 4);
       heading(sourceTitle(where));
       if (state === "short") rows.push(h("div", { class: "pal-note" }, "Keep typing, or press Enter to search."));
-      else if (state === "loading" && !found) rows.push(h("div", { class: "pal-note" }, h("span", { class: "spinner" }), "Searching…"));
+      else if (state === "loading" && !found) rows.push(h("div", { class: "pal-note" }, loader("Searching…", "inline")));
       else if (state === "error") rows.push(h("div", { class: "pal-note status-failed" }, found && found.error || "The search failed."));
       else if (found && !found.results.length) rows.push(h("div", { class: "pal-note" },
         "No matches in your access. Try another source or search term."));
@@ -5325,7 +5357,7 @@ async function searchPage() {
     f.q.focus();
     return;
   }
-  results.replaceChildren(h("div", { class: "empty" }, h("div", { class: "spinner" }), "Searching…"));
+  results.replaceChildren(loader("Searching…"));
   const q = new URLSearchParams({ q: query });
   for (const k of SEARCH_FILTERS) if (p.get(k)) q.set(k, p.get(k));
   const d = await api("/api/messages?" + q);
@@ -5372,7 +5404,7 @@ async function sharedPage(section) {
   const range=h("select",{"aria-label":"Date range",onchange:()=>navigate(link({period:range.value}))},
     [7,30,90,365].map(d=>h("option",{value:d,selected:days===d},"Last "+d+" days")));
   const input=h("input",{type:"search","aria-label":"Search "+title,value:q,placeholder:"Search "+title.toLowerCase()});
-  const box=h("section",{class:"ci-collection ci-cards"+(section==="reports"?" ci-report-cards":""),"aria-live":"polite"},h("div",{class:"empty"},"Loading…"));
+  const box=h("section",{class:"ci-collection ci-cards"+(section==="reports"?" ci-report-cards":""),"aria-live":"polite"},loader());
   const download=h("button",{class:"btn",type:"button",disabled:true},icon("download"),"Export CSV");
   const legacy=source==="email" && isConsole()?h("a",{class:"btn",href:"/"+section+"?mode=email"},
     icon("mail"),({actionable:"Email actions by person",knowledge:"Email knowledge map",files:"Email file browser",risks:"Email risk dashboard",reports:"Email report builder",review:"Email review tools"})[section]):null;
@@ -5558,7 +5590,7 @@ async function route() {
   const slow = setTimeout(() => {
     if (mine === current && !mine.shown) {
       main().replaceChildren(h("div", { class: "page" }, pageHead(entry ? entry[1] : "Loading", null),
-        card({}, h("div", { class: "empty" }, h("div", { class: "spinner" }), "Loading…"))));
+        loader(entry ? "Loading " + entry[1] : "Loading…", "page")));
     }
   }, 150);
   try {
@@ -5606,7 +5638,7 @@ async function render() {
   const readBack = document.getElementById("read-back");
   readBack.replaceChildren(icon("back"), "Back"); readBack.onclick = stopReading;
   if (!token() && canSignInSilently() && !signInNote) {
-    main().replaceChildren(h("p", { class: "muted", style: "padding:24px" }, "Signing in…"));
+    main().replaceChildren(loader("Signing in…", "page"));
     await signIn(true);
     return;
   }
@@ -5677,6 +5709,8 @@ document.addEventListener("click", e => {
   navigate(url.pathname + url.search);
 });
 window.addEventListener("DOMContentLoaded", async () => {
+  installLoadMelt();
+  main().replaceChildren(loader("Loading…", "page"));
   try {
     CFG = await (await fetch("/config.json")).json();
     const params = new URLSearchParams(location.search);
