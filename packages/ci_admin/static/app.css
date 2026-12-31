@@ -383,10 +383,54 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; }
   display: grid; place-items: center; color: var(--text-2); }
 .lab-empty .i-wrap svg.i { width: 22px; height: 22px; }
 .lab-empty-title { font-size: 17px; font-weight: 600; }
-.spinner { width: 26px; height: 26px; border-radius: 50%; border: 2.5px solid var(--line); border-top-color: var(--text);
-  margin: 0 auto 12px; animation: spin .8s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+/* ---------- loading ----------
+   "Four Become One" (loader() in app.js), one 3.6 s loop: the whole group turns twice by
+   half a circle, each tile slides in along its own diagonal (--x, --y) and springs back
+   out, and the mark shows while they are together. Hidden for the first moment, so a
+   page that loads at once never flashes it. */
+.load { display: grid; justify-items: center; align-content: center; gap: 16px; padding: 40px 20px; min-height: 250px;
+  color: var(--text-2); font-size: 13.5px; font-weight: 500; text-align: center; animation: load-in .35s ease-out .25s backwards; }
+.load-art { width: 84px; height: 84px; overflow: visible; }
+.load.page { min-height: calc(100dvh - 300px); gap: 20px; padding-bottom: 12vh; font-size: 15px; font-weight: 600; color: var(--text); }
+.load.page .load-art { width: 116px; height: 116px; }
+.load.inline { display: inline-flex; align-items: center; gap: 9px; min-height: 0; padding: 0; font: inherit; color: var(--muted); }
+.load.inline .load-art { width: 18px; height: 18px; flex: none; }
+.load-defs { position: absolute; }
+/* Only the moving parts: an origin here would also shift the placed icons. */
+.load-turn, .load-mark, .load-ring { transform-box: view-box; transform-origin: 48px 48px; }
+.load-turn { animation: load-turn 3.6s cubic-bezier(.65, 0, .35, 1) infinite; }
+.load-tile { fill: var(--primary); animation: load-slide 3.6s ease-in-out infinite; }
+.load-tile.t0 { --x: 1px; --y: 1px; }
+.load-tile.t1 { --x: -1px; --y: 1px; fill: #0b7a37; animation-delay: .04s; }
+.load-tile.t2 { --x: -1px; --y: -1px; animation-delay: .08s; }
+.load-tile.t3 { --x: 1px; --y: -1px; fill: #0b7a37; animation-delay: .12s; }
+.load-icon, .load-mark g { fill: none; stroke: var(--on-primary); stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+.load-icon { animation: load-icon 3.6s ease-in-out infinite; }
+.load-mark { opacity: 0; animation: load-mark 3.6s ease-out infinite; }
+.load-mark > rect { fill: var(--primary); }
+.load-ring { fill: none; stroke: var(--primary); stroke-width: 1.5; opacity: 0; animation: load-ring 3.6s ease-out infinite; }
+@keyframes load-in { from { opacity: 0; } }
+@keyframes load-turn { 0%, 8% { transform: rotate(0); } 45%, 61% { transform: rotate(180deg); } 95%, 100% { transform: rotate(360deg); } }
+@keyframes load-slide {
+  0%, 5%, 92%, 100% { transform: translate(0, 0); }
+  12% { transform: translate(calc(var(--x) * -3), calc(var(--y) * -3)); }
+  42%, 61% { transform: translate(calc(var(--x) * 11.8), calc(var(--y) * 11.8)); }
+  71% { transform: translate(calc(var(--x) * -3.2), calc(var(--y) * -3.2)); }
+  79% { transform: translate(calc(var(--x) * 1.1), calc(var(--y) * 1.1)); }
+  86% { transform: translate(calc(var(--x) * -.4), calc(var(--y) * -.4)); }
+}
+@keyframes load-icon { 0%, 12%, 95%, 100% { opacity: 1; } 24%, 84% { opacity: 0; } }
+@keyframes load-mark {
+  0%, 44.9% { opacity: 0; transform: scale(.92); }
+  45% { opacity: 1; transform: scale(.96); }
+  49% { opacity: 1; transform: scale(1.09); }
+  53% { opacity: 1; transform: scale(.985); }
+  57%, 60% { opacity: 1; transform: scale(1); }
+  62%, 100% { opacity: 0; transform: scale(1); }
+}
+@keyframes load-ring { 0%, 45% { opacity: 0; transform: scale(.9); } 45.1% { opacity: .4; transform: scale(.9); }
+  72%, 100% { opacity: 0; transform: scale(1.95); } }
+@media (prefers-reduced-motion: reduce) { .load, .load-art * { animation: none; } }
 .verdict { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; align-items: center; padding: 20px 22px; }
 .verdict > * { min-width: 0; overflow-wrap: anywhere; }
 .v-left { display: flex; align-items: center; gap: 14px; }
@@ -827,7 +871,6 @@ dialog.palette::backdrop { background: rgba(0, 0, 0, 0.28); }
 .pal-list.busy .pal-result { opacity: .55; }
 .pal-label { font-size: 12px; color: var(--muted); padding: 10px 10px 4px; }
 .pal-note { display: flex; align-items: center; gap: 10px; padding: 12px 10px; color: var(--muted); }
-.pal-note .spinner { width: 14px; height: 14px; margin: 0; }
 .pal-item { display: block; width: 100%; text-align: left; font: inherit; color: inherit; background: none; border: 0;
   border-radius: 10px; padding: 9px 10px; cursor: pointer; }
 .pal-item.on { background: var(--hover); }
